@@ -17,17 +17,6 @@ try:
 except ImportError:
     psutil = None
 
-def is_admin():
-    """
-    检查程序是否以管理员权限运行
-    """
-    try:
-        return os.getuid() == 0
-    except AttributeError:
-        # Windows系统
-        import ctypes
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0
-
 def get_client_info():
     """
     通过psutil获取LeagueClient的端口和token信息
@@ -314,8 +303,6 @@ class LolAutoAcceptGUI:
             self.stop_listening()
 
     def check_admin(self):
-        if not is_admin():
-            messagebox.showwarning("权限提示", "建议以管理员权限运行此程序，以确保能正常读取游戏客户端进程信息。\n右键点击程序，选择'以管理员身份运行'。")
         return True
 
     def log_message(self, message):
