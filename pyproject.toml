@@ -1,0 +1,7 @@
+[project]
+name = "lol-auto-accept"
+version = "0.1.0"
+requires-python = ">=3.9"
+dependencies = [
+    "psutil>=7.2.2",
+]
