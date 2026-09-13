@@ -53,6 +53,48 @@ uv run main.py
 - 原帖地址：https://www.52pojie.cn/thread-2053819-1-1.html
 - 感谢原作者分享源码与思路
 
+## 📦 打包为单文件 EXE（Nuitka）
+
+推荐使用 **Nuitka** 打包，生成的 EXE 体积小、启动快、杀毒软件误报极低。
+
+### 安装 Nuitka
+```bash
+uv pip install nuitka
+```
+
+### 打包命令
+```bash
+# 单文件、无控制台、带图标、包含tkinter插件
+uv run python -m nuitka \
+    --standalone \
+    --onefile \
+    --windows-console-mode=disable \
+    --enable-plugin=tk-inter \
+    --windows-icon-from-ico=res/zilean_transparent.ico \
+    --output-filename=lol_accept.exe \
+    --output-dir=dist \
+    --assume-yes-for-downloads \
+    --remove-output \
+    main.py
+```
+
+### 参数说明
+| 参数 | 作用 |
+|------|------|
+| `--standalone` | 独立模式，包含所有依赖 |
+| `--onefile` | 打包为单个 EXE 文件 |
+| `--windows-console-mode=disable` | 隐藏控制台窗口（GUI程序必加） |
+| `--enable-plugin=tk-inter` | 正确打包 tkinter/Tcl/Tk |
+| `--windows-icon-from-ico=...` | 设置 EXE 图标（同时也是窗口/任务栏图标需配合代码 `root.iconbitmap()`） |
+| `--assume-yes-for-downloads` | 自动下载依赖工具（如 Dependency Walker） |
+
+### 输出
+- `dist/lol_accept.exe` —— 约 8 MB，单文件无依赖，可直接分发
+- 首次打包会自动下载依赖工具，耗时较长；后续利用缓存极快
+
+### 图标制作（可选）
+或使用项目自带的 `res/zilean_transparent.ico`（已去除背景的时光老头头像）。
+
 ## ⚠️ 免责声明
 
 -   本工具仅供学习和便利之用。

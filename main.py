@@ -155,12 +155,31 @@ def accept_match(port, token):
         print(f"接受匹配时出错: {e}")
         return False
 
+def get_resource_path(relative_path):
+    """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
+    # Nuitka onefile 模式：资源解压在临时目录，通过 sys._MEIPASS 或 sys.argv[0] 所在目录获取
+    if getattr(sys, 'frozen', False):
+        # 打包后的环境
+        base_path = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
+    else:
+        # 开发环境
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_path, relative_path)
+
+
 class LolAutoAcceptGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("LOL 自动接受匹配")
         self.root.geometry("500x450")
         self.root.resizable(False, False)
+
+        # 设置窗口图标和任务栏图标
+        try:
+            icon_path = get_resource_path("res/zilean_transparent.ico")
+            self.root.iconbitmap(icon_path)
+        except Exception:
+            pass  # 图标加载失败时静默忽略
 
         # 初始化变量
         self.port = None
