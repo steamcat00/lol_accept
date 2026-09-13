@@ -15,8 +15,9 @@
 ## 📋 要求
 
 - **操作系统**: Windows
-- **Python**: 3.x
+- **Python**: 3.9+
 - **依赖管理**: 推荐使用 `uv` (自动管理虚拟环境和依赖)
+- **运行时依赖**: `psutil` (由 uv 自动安装)
 
 ## 🚀 如何使用
 
@@ -30,9 +31,11 @@ uv run main.py
 ```
 
 ### 方式二：传统 pip 方式
-1.  **确保 Python 环境已安装**。
-2.  **安装依赖**:
+1.  **确保 Python 3.9+ 环境已安装**。
+2.  **创建虚拟环境并安装依赖**:
     ```bash
+    python -m venv .venv
+    .venv\Scripts\activate
     pip install psutil
     ```
 3.  **运行程序**:

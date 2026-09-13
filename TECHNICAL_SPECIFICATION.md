@@ -11,26 +11,29 @@
 程序采用单体架构，主要由以下几个模块构成：
 
 1.  **图形用户界面 (GUI)**: 基于 `tkinter` 构建，负责用户交互、状态显示和参数配置。
-2.  **客户端信息获取模块**: 通过执行 Windows 系统命令 (`WMIC`) 来获取 LCU API 的通信端口和授权令牌。
+2.  **客户端信息获取模块**: 通过 `psutil` 遍历系统进程，定位 `LeagueClientUx.exe` 并从其命令行参数中解析 LCU API 的通信端口 (`--app-port`) 和授权令牌 (`--remoting-auth-token`)。
 3.  **LCU API 交互模块**: 负责构建 HTTP 请求，与 LCU API 进行安全通信，以获取游戏状态并发送“接受对局”指令。
 4.  **主控逻辑与监控循环**: 一个独立的后台线程，负责定时轮询 LCU API，监控游戏状态，并在检测到对局时触发接受逻辑。
+5.  **客户端连接保活模块**: 定时探测客户端连接状态，检测到断开时自动重新获取凭据，实现断线重连。
 
 ## 3. 核心技术栈
 
 -   **GUI 框架**: `tkinter` (Python 标准库)
     -   用于构建整个应用程序的窗口、按钮、标签、文本框等图形界面元素。
     -   使用 `ttk` 模块来提供更现代的外观和样式。
--   **进程通信**: `subprocess` 模块
-    -   用于执行 `WMIC PROCESS WHERE "name='LeagueClientUx.exe'" GET commandline` 命令，从而获取英雄联盟客户端启动时附带的命令行参数。
+-   **进程管理**: `psutil` (第三方依赖)
+    -   用于跨平台遍历系统进程，定位 `LeagueClientUx.exe` 进程。
+    -   从进程的命令行参数 (`cmdline`) 中提取端口和令牌，无需调用外部 `WMIC` 命令，更高效且无需管理员权限。
 -   **文本处理**: `re` (正则表达式)
-    -   用于从 `WMIC` 命令返回的冗长字符串中精确提取 `--app-port` (端口) 和 `--remoting-auth-token` (令牌) 的值。
--   **HTTP 通信**: `urllib.request` 模块
+    -   用于从命令行参数字符串中精确提取 `--app-port` (端口) 和 `--remoting-auth-token` (令牌) 的值。
+-   **HTTP 通信**: `urllib.request` 模块 (标准库)
     -   用于向 LCU API 发送 HTTPS 请求。LCU API 是一个 RESTful API。
 -   **安全与加密**:
     -   `ssl`: LCU API 使用自签名 SSL 证书，因此在发送请求时，需要使用 `ssl` 模块创建一个不验证证书的上下文，以避免握手失败。
     -   `base64`: LCU API 的认证方式是 HTTP Basic Auth。需要将 `riot:{token}` 这个字符串编码为 Base64，并放入 `Authorization` 请求头中。
--   **并发模型**: `threading` 模块
+-   **并发模型**: `threading` 模块 (标准库)
     -   GUI 操作必须在主线程中执行。而网络请求和轮询是耗时操作，如果放在主线程会造成界面卡死。因此，程序启动一个独立的守护线程 (`daemon=True`) 来运行监控循环 (`listen_loop`)，实现了后台任务与前台界面的分离。
+    -   使用 `root.after()` 实现从后台线程安全地更新 Tkinter UI 控件。
 
 ## 4. 程序流程
 
@@ -77,15 +80,14 @@ graph TD
 ### 详细步骤说明
 
 1.  **启动与初始化**:
-    -   程序启动时，首先调用 `is_admin()` 检查是否拥有管理员权限。这是执行 `WMIC` 命令所必需的。
-    -   若无权限，则弹窗提示并退出。
-    -   若有权限，则初始化 `tkinter` 主窗口和所有 UI 控件。
-    -   程序会自动触发 `start_listening`，开启自动接受功能。
+    -   程序启动时，初始化 `tkinter` 主窗口和所有 UI 控件。
+    -   程序会自动触发 `start_listening`，开启自动接受功能（默认开启）。
 
 2.  **获取客户端凭据**:
     -   在后台监听线程中，首先调用 `get_client_info()`。
-    -   该函数执行 `WMIC` 命令，找到 `LeagueClientUx.exe` 进程，并获取其完整的命令行启动参数。
-    -   使用正则表达式从命令行参数中解析出 `--app-port` 和 `--remoting-auth-token`。
+    -   该函数使用 `psutil.process_iter()` 遍历进程，查找名为 `LeagueClientUx.exe` 的进程。
+    -   从进程的 `cmdline` 中使用正则表达式解析出 `--app-port` 和 `--remoting-auth-token`。
+    -   此方式无需管理员权限，且比 `WMIC` 更快、更可靠。
     -   如果获取失败（通常是因为客户端未运行），程序会等待5秒后重试。
 
 3.  **监控循环**:
@@ -104,8 +106,8 @@ graph TD
     -   如果请求成功 (HTTP 状态码为 204 No Content)，则认为接受成功，记录日志并更新 `last_accepted` 时间戳。
     -   如果失败，则记录失败日志。
 
-5.  **连接维持**:
-    -   程序还包含一个 `check_client_connection` 的定时任务，每5秒会尝试向客户端发送一个简单请求。
+5.  **连接维持与断线重连**:
+    -   程序包含一个 `check_client_connection` 定时任务，每5秒尝试向客户端发送一个简单请求 (`/riotclient/app-name`)。
     -   如果请求失败，说明客户端可能已关闭或重启。程序会自动尝试重新获取客户端的端口和令牌，以实现断线重连。
 
 6.  **停止与退出**:
