@@ -152,8 +152,9 @@ class LolAutoAcceptGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("LOL 自动接受匹配")
-        self.root.geometry("500x490")
-        self.root.resizable(False, False)
+        self.root.geometry("860x440")
+        self.root.minsize(760, 400)
+        self.root.resizable(True, True)
 
         # 设置窗口图标和任务栏图标
         try:
@@ -218,23 +219,31 @@ class LolAutoAcceptGUI:
         self.style.configure('Switch.TLabel', font=('Arial', 10, 'bold'))
 
         # 主框架
-        main_frame = ttk.Frame(self.root, padding="20")
+        main_frame = ttk.Frame(self.root, padding="15")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
         # 标题
         title_label = ttk.Label(main_frame, text="LOL 自动接受匹配", style='Title.TLabel')
-        title_label.pack(pady=(0, 20))
+        title_label.pack(pady=(0, 15))
+
+        # 内容区：左侧控制面板 + 右侧运行日志
+        content_frame = ttk.Frame(main_frame)
+        content_frame.pack(fill=tk.BOTH, expand=True)
+
+        # ===== 左侧：控制面板 =====
+        left_frame = ttk.Frame(content_frame)
+        left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 12))
 
         # 状态显示框架
-        status_frame = ttk.LabelFrame(main_frame, text="当前状态", padding="15", style='Section.TLabelframe')
-        status_frame.pack(fill=tk.X, pady=(0, 15))
+        status_frame = ttk.LabelFrame(left_frame, text="当前状态", padding="15", style='Section.TLabelframe')
+        status_frame.pack(fill=tk.X, pady=(0, 12))
 
         self.status_label = ttk.Label(status_frame, text="未运行", style='Status.TLabel')
         self.status_label.pack()
 
         # 延迟设置框架
-        delay_frame = ttk.LabelFrame(main_frame, text="接受延迟设置", padding="15", style='Section.TLabelframe')
-        delay_frame.pack(fill=tk.X, pady=(0, 15))
+        delay_frame = ttk.LabelFrame(left_frame, text="接受延迟设置", padding="15", style='Section.TLabelframe')
+        delay_frame.pack(fill=tk.X, pady=(0, 12))
 
         delay_inner_frame = ttk.Frame(delay_frame)
         delay_inner_frame.pack(fill=tk.X)
@@ -244,13 +253,14 @@ class LolAutoAcceptGUI:
         self.delay_var = tk.StringVar(value="5")
         self.delay_entry = ttk.Entry(delay_inner_frame, textvariable=self.delay_var, width=10,
                                     font=('Arial', 10))
-        self.delay_entry.pack(side=tk.LEFT, padx=(10, 10))
+        self.delay_entry.pack(side=tk.LEFT, padx=(10, 0))
 
-        ttk.Label(delay_inner_frame, text="(检测到匹配后延迟多少秒接受)", font=('Arial', 9)).pack(side=tk.LEFT)
+        ttk.Label(delay_frame, text="(检测到匹配后延迟多少秒接受)",
+                  font=('Arial', 9), foreground='#888888').pack(anchor=tk.W, pady=(4, 0))
 
         # 开关控制框架
-        switch_frame = ttk.LabelFrame(main_frame, text="自动接受控制", padding="15", style='Section.TLabelframe')
-        switch_frame.pack(fill=tk.X, pady=(0, 15))
+        switch_frame = ttk.LabelFrame(left_frame, text="自动接受控制", padding="15", style='Section.TLabelframe')
+        switch_frame.pack(fill=tk.X, pady=(0, 12))
 
         switch_inner_frame = ttk.Frame(switch_frame)
         switch_inner_frame.pack(fill=tk.X)
@@ -276,26 +286,26 @@ class LolAutoAcceptGUI:
         self.switch_scale.configure(command=self.toggle_auto_accept)
 
         # 工具入口
-        tool_frame = ttk.Frame(main_frame)
-        tool_frame.pack(fill=tk.X, pady=(0, 15))
+        tool_frame = ttk.Frame(left_frame)
+        tool_frame.pack(fill=tk.X, pady=(0, 12))
 
         ttk.Button(tool_frame, text="对局记录查重", command=self.open_match_history_window).pack(fill=tk.X)
 
-        # 日志显示框架
-        log_frame = ttk.LabelFrame(main_frame, text="运行日志", padding="10", style='Section.TLabelframe')
-        log_frame.pack(fill=tk.BOTH, expand=True)
+        # ===== 右侧：运行日志（占满剩余宽度与高度）=====
+        log_frame = ttk.LabelFrame(content_frame, text="运行日志", padding="10", style='Section.TLabelframe')
+        log_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # 创建日志文本框和滚动条
+        # 创建日志文本框和垂直滚动条
         log_text_frame = ttk.Frame(log_frame)
         log_text_frame.pack(fill=tk.BOTH, expand=True)
 
         self.log_text = tk.Text(log_text_frame, height=10, state=tk.DISABLED,
-                               font=("Consolas", 9))
+                               font=("Consolas", 9), wrap=tk.WORD)
         log_scrollbar = ttk.Scrollbar(log_text_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scrollbar.set)
 
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
     def auto_start_detection(self):
         """程序启动后自动开始检测"""
