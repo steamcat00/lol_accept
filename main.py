@@ -17,6 +17,11 @@ try:
 except ImportError:
     psutil = None
 
+try:
+    import websocket
+except ImportError:
+    websocket = None
+
 def get_client_info():
     """
     通过psutil获取LeagueClient的端口和token信息
@@ -116,13 +121,6 @@ def get_ready_check(port, token):
         return data
     return None
 
-def check_ready_check_status(port, token):
-    """
-    检查是否处于准备确认状态
-    """
-    data = get_ready_check(port, token)
-    return data.get('state', 'None') if data else 'None'
-
 def accept_match(port, token):
     """
     接受匹配
@@ -170,7 +168,10 @@ class LolAutoAcceptGUI:
         self.delay = 5  # 默认延迟5秒
         self.last_accepted = 0  # 上次接受匹配的时间
         self.animation_id = None
-        self.client_check_job = None  # 客户端检查任务
+        self.ws_app = None  # 当前 WebSocket 连接
+        self.gameflow_phase = 'None'  # 最近一次收到的游戏阶段
+        self.ready_check_state = None  # 最近一次收到的准备确认状态
+        self.accept_scheduled = False  # 是否已调度本次匹配的延迟接受
 
         # 状态映射
         self.status_mapping = {
@@ -347,20 +348,6 @@ class LolAutoAcceptGUI:
             self.root.after_cancel(self.animation_id)
             self.animation_id = None
 
-    def get_client_info_wrapper(self):
-        self.log_message("正在获取League of Legends客户端信息...")
-        self.port, self.token = get_client_info()
-
-        if not self.port or not self.token:
-            self.log_message("请确保League of Legends客户端正在运行!")
-            return False
-
-        self.log_message(f"成功获取客户端信息:")
-        self.log_message(f"端口: {self.port}")
-        self.log_message(f"Token: {self.token}")
-
-        return True
-
     def start_listening(self):
         # 如果已经在运行，则不重复启动
         if self.is_running:
@@ -388,99 +375,159 @@ class LolAutoAcceptGUI:
 
         self.log_message("开始监听匹配...")
 
-        # 启动客户端连接检查
-        self.start_client_check()
-
     def stop_listening(self):
         self.is_running = False
-        # 停止客户端检查
-        if self.client_check_job:
-            self.root.after_cancel(self.client_check_job)
-            self.client_check_job = None
+        self.accept_scheduled = False
+        self.gameflow_phase = 'None'
+        self.ready_check_state = None
         self.update_status('None')
         self.stop_animation()
         self.log_message("停止监听匹配")
-
-    def start_client_check(self):
-        """启动客户端连接检查"""
-        def check_client_connection():
-            if self.is_running:
-                # 尝试发送一个简单的请求来检查连接是否仍然有效
-                try:
-                    url = f"https://127.0.0.1:{self.port}/riotclient/app-name"
-                    headers = create_auth_header(self.token)
-
-                    # 创建不验证SSL的请求上下文
-                    context = ssl.create_default_context()
-                    context.check_hostname = False
-                    context.verify_mode = ssl.CERT_NONE
-
-                    request = urllib.request.Request(url, headers=headers)
-                    urllib.request.urlopen(request, context=context, timeout=3)
-                    # 如果成功，继续检查
-                except Exception:
-                    # 如果失败，尝试重新获取客户端信息
-                    self.log_message("检测到客户端连接断开，尝试重新连接...")
-                    if self.get_client_info_wrapper():
-                        self.log_message("重新连接成功!")
-                    else:
-                        self.log_message("重新连接失败!")
-
-                # 每5秒检查一次连接
-                self.client_check_job = self.root.after(5000, check_client_connection)
-
-        # 启动检查
-        self.client_check_job = self.root.after(5000, check_client_connection)
+        # 主动关闭 WebSocket 连接，使监听线程尽快退出
+        if self.ws_app:
+            try:
+                self.ws_app.close()
+            except Exception:
+                pass
+        self.ws_app = None
 
     def listen_loop(self):
+        """监听线程：维持与客户端的 WebSocket 连接，实时接收 LCU 事件"""
+        if websocket is None:
+            self.log_message("缺少 websocket-client 库，无法启动监听! 请执行: uv sync 或 pip install websocket-client")
+            return
+
         while self.is_running:
             try:
-                # 如果没有端口和token，先获取客户端信息
-                if not self.port or not self.token:
-                    if not self.get_client_info_wrapper():
-                        self.log_message("等待客户端启动...")
-                        time.sleep(5)
-                        continue
+                # 每次连接前重新获取凭据（客户端重启会更换端口和token）
+                port, token = get_client_info()
+                if not port or not token:
+                    self.port = self.token = None
+                    self.log_message("等待客户端启动...")
+                    time.sleep(5)
+                    continue
 
-                # 检查游戏状态
-                gameflow_status = check_game_status(self.port, self.token)
+                self.port, self.token = port, token
+                self.log_message(f"成功获取客户端信息(端口: {port})，正在建立 WebSocket 连接...")
+                self.run_websocket(port, token)  # 阻塞直到连接断开
 
-                # 如果处于准备状态，检查更详细的状态
-                ready_check_status = None
-                if gameflow_status == 'ReadyCheck':
-                    ready_check_status = check_ready_check_status(self.port, self.token)
-
-                # 更新状态显示
-                self.root.after(0, self.update_status, gameflow_status, ready_check_status)
-
-                # 检查是否需要接受匹配
-                if gameflow_status == 'ReadyCheck':
-                    # 检查是否在冷却期内（避免重复接受）
-                    current_time = time.time()
-                    if current_time - self.last_accepted > 10:  # 至少间隔10秒
-                        self.log_message(f"检测到匹配，将在 {self.delay} 秒后接受...")
-                        # 延迟接受
-                        time.sleep(self.delay)
-                        if self.is_running:  # 再次检查是否仍在运行
-                            success = accept_match(self.port, self.token)
-                            if success:
-                                self.log_message("成功接受匹配!")
-                                self.last_accepted = time.time()
-                            else:
-                                self.log_message("接受匹配失败!")
-
-                # 每秒检查一次
-                time.sleep(1)
-
+                if self.is_running:
+                    self.log_message("WebSocket 连接断开，尝试重连...")
+                    time.sleep(2)
             except Exception as e:
-                # 检查是否是因为连接断开导致的错误
                 if self.is_running:  # 只有在运行状态下才记录错误
-                    self.log_message(f"运行时出错: {e}")
-                    # 等待5秒后继续
+                    self.log_message(f"监听线程出错: {e}")
                     time.sleep(5)
                 else:
-                    # 如果已经停止，则退出循环
                     break
+
+    def run_websocket(self, port, token):
+        """建立 WebSocket 连接并阻塞接收事件，直到连接断开"""
+        auth_string = f"riot:{token}"
+        encoded_auth = base64.b64encode(auth_string.encode('utf-8')).decode('utf-8')
+
+        ws = websocket.WebSocketApp(
+            f"wss://127.0.0.1:{port}/",
+            header=[f"Authorization: Basic {encoded_auth}"],
+            subprotocols=["wamp"],
+            on_open=self.on_ws_open,
+            on_message=self.on_ws_message,
+        )
+        self.ws_app = ws
+
+        # ping_interval: 连接失效(如客户端异常退出)时最多约15秒内感知并触发重连
+        ws.run_forever(sslopt={"cert_reqs": ssl.CERT_NONE}, ping_interval=10, ping_timeout=5)
+        self.ws_app = None
+
+    def on_ws_open(self, ws):
+        """连接建立后订阅所有 LCU 事件，并主动查询一次当前状态"""
+        if not self.is_running:
+            ws.close()
+            return
+        self.log_message("WebSocket 已连接，开始订阅客户端事件")
+        try:
+            # [5, "OnJsonApiEvent"] 为 WAMP 订阅指令，订阅所有 LCU 接口事件
+            ws.send('[5, "OnJsonApiEvent"]')
+        except Exception as e:
+            self.log_message(f"订阅事件失败: {e}")
+            return
+        # WebSocket 只推送变化，连接前已处于的状态需要主动查询同步
+        self.root.after(0, self.sync_initial_status)
+
+    def on_ws_message(self, ws, message):
+        """解析 WAMP 事件消息并分发到主线程"""
+        try:
+            msg = json.loads(message)
+        except (ValueError, TypeError):
+            return
+        # 事件格式: [0, "OnJsonApiEvent", {"uri": ..., "eventType": ..., "data": ...}]
+        if not (isinstance(msg, list) and len(msg) >= 3 and isinstance(msg[2], dict)):
+            return
+        payload = msg[2]
+        uri = payload.get('uri')
+        data = payload.get('data')
+
+        if uri == '/lol-gameflow/v1/gameflow-phase':
+            self.root.after(0, self.on_gameflow_phase, data)
+        elif uri == '/lol-matchmaking/v1/ready-check' and isinstance(data, dict):
+            self.root.after(0, self.on_ready_check_update, data)
+
+    def sync_initial_status(self):
+        """连接建立后主动查询一次当前状态（主线程）"""
+        if not self.is_running:
+            return
+        phase = check_game_status(self.port, self.token)
+        self.gameflow_phase = phase
+        if phase == 'ReadyCheck':
+            ready_data = get_ready_check(self.port, self.token)
+            if ready_data:
+                self.on_ready_check_update(ready_data)
+                return
+        self.ready_check_state = None
+        self.update_status(phase)
+
+    def on_gameflow_phase(self, phase):
+        """处理游戏阶段变化事件（主线程）"""
+        if phase == self.gameflow_phase:
+            return
+        self.gameflow_phase = phase
+        if phase == 'ReadyCheck':
+            self.update_status(phase, self.ready_check_state)
+        else:
+            self.accept_scheduled = False
+            self.ready_check_state = None
+            self.update_status(phase)
+
+    def on_ready_check_update(self, data):
+        """处理准备确认状态事件（主线程）"""
+        state = data.get('state', 'None')
+        self.ready_check_state = state
+        # gameflow-phase 事件可能晚于 ready-check 事件到达，此时先按等待接受显示
+        phase = self.gameflow_phase if self.gameflow_phase != 'None' else 'ReadyCheck'
+        self.update_status(phase, state)
+
+        # 自动接受：冷却期10秒防重复，accept_scheduled 防同一局重复调度
+        if (self.is_running and state == 'InProgress'
+                and not self.accept_scheduled
+                and time.time() - self.last_accepted > 10):
+            self.log_message(f"检测到匹配，将在 {self.delay} 秒后接受...")
+            self.accept_scheduled = True
+            self.root.after(max(self.delay, 0) * 1000, self.do_accept)
+
+    def do_accept(self):
+        """延迟结束后执行接受匹配（主线程）"""
+        self.accept_scheduled = False
+        if not self.is_running:
+            return
+        # 延迟期间对局可能已被取消或接受
+        if check_game_status(self.port, self.token) != 'ReadyCheck':
+            self.log_message("匹配已取消或已接受，跳过自动接受")
+            return
+        if accept_match(self.port, self.token):
+            self.log_message("成功接受匹配!")
+            self.last_accepted = time.time()
+        else:
+            self.log_message("接受匹配失败!")
 
 def main():
     root = tk.Tk()

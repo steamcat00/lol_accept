@@ -12,9 +12,9 @@
 
 1.  **图形用户界面 (GUI)**: 基于 `tkinter` 构建，负责用户交互、状态显示和参数配置。
 2.  **客户端信息获取模块**: 通过 `psutil` 遍历系统进程，定位 `LeagueClientUx.exe` 并从其命令行参数中解析 LCU API 的通信端口 (`--app-port`) 和授权令牌 (`--remoting-auth-token`)。
-3.  **LCU API 交互模块**: 负责构建 HTTP 请求，与 LCU API 进行安全通信，以获取游戏状态并发送“接受对局”指令。
-4.  **主控逻辑与监控循环**: 一个独立的后台线程，负责定时轮询 LCU API，监控游戏状态，并在检测到对局时触发接受逻辑。
-5.  **客户端连接保活模块**: 定时探测客户端连接状态，检测到断开时自动重新获取凭据，实现断线重连。
+3.  **LCU API 交互模块**: 负责构建 HTTPS 请求，与 LCU API 进行安全通信（统一的 `lcu_request` 封装），以获取游戏状态并发送“接受对局”指令。
+4.  **WebSocket 事件监听模块**: 一个独立的后台线程，与客户端建立 WebSocket (WAMP) 连接，订阅 `OnJsonApiEvent` 事件，实时接收游戏阶段与匹配确认状态的变化，并在检测到对局时调度接受逻辑。
+5.  **断线重连机制**: WebSocket 断开后，监听线程自动重新获取客户端凭据并重建连接；连接建立后主动查询一次当前状态完成同步。
 
 ## 3. 核心技术栈
 
@@ -28,11 +28,16 @@
     -   用于从命令行参数字符串中精确提取 `--app-port` (端口) 和 `--remoting-auth-token` (令牌) 的值。
 -   **HTTP 通信**: `urllib.request` 模块 (标准库)
     -   用于向 LCU API 发送 HTTPS 请求。LCU API 是一个 RESTful API。
+    -   所有请求统一通过 `lcu_request(port, token, method, path)` 封装发送，返回 `(HTTP状态码, 解析后的JSON)`。
+-   **WebSocket 通信**: `websocket-client` (第三方依赖)
+    -   LCU 在同一端口同一 Token 上开放了 WebSocket (WAMP 协议) 端点 `wss://127.0.0.1:{port}/`。
+    -   连接建立后发送 WAMP 订阅指令 `[5, "OnJsonApiEvent"]`，即可实时接收所有 LCU 接口的事件推送（消息格式为 `[0, "OnJsonApiEvent", {"uri": ..., "eventType": ..., "data": ...}]`），彻底替代秒级轮询。
+    -   使用 `WebSocketApp.run_forever()` 维持连接，并启用心跳（10 秒间隔 ping、5 秒超时）以尽快感知死连接。
 -   **安全与加密**:
     -   `ssl`: LCU API 使用自签名 SSL 证书，因此在发送请求时，需要使用 `ssl` 模块创建一个不验证证书的上下文，以避免握手失败。
     -   `base64`: LCU API 的认证方式是 HTTP Basic Auth。需要将 `riot:{token}` 这个字符串编码为 Base64，并放入 `Authorization` 请求头中。
 -   **并发模型**: `threading` 模块 (标准库)
-    -   GUI 操作必须在主线程中执行。而网络请求和轮询是耗时操作，如果放在主线程会造成界面卡死。因此，程序启动一个独立的守护线程 (`daemon=True`) 来运行监控循环 (`listen_loop`)，实现了后台任务与前台界面的分离。
+    -   GUI 操作必须在主线程中执行。而网络请求和 WebSocket 事件监听是耗时操作，如果放在主线程会造成界面卡死。因此，程序启动一个独立的守护线程 (`daemon=True`) 来运行监听循环 (`listen_loop`)，实现了后台任务与前台界面的分离。
     -   使用 `root.after()` 实现从后台线程安全地更新 Tkinter UI 控件。
 
 ## 4. 程序流程
@@ -43,37 +48,35 @@
 
 ```mermaid
 graph TD
-    A[程序启动] --> B{检查管理员权限};
-    B -- 是 --> C[初始化GUI界面];
-    B -- 否 --> D[弹出错误提示并退出];
-    C --> E[自动启动监听线程];
-    E --> F{获取客户端信息 (端口/Token)};
-    F -- 成功 --> G[进入监控循环];
-    F -- 失败 --> H[记录日志: "等待客户端启动"];
-    H --> |延迟5秒| F;
+    A[程序启动] --> B[初始化GUI界面];
+    B --> C[自动启动监听线程];
+    C --> D{获取客户端信息 (端口/Token)};
+    D -- 失败 --> E[记录日志: "等待客户端启动"];
+    E --> |延迟5秒| D;
+    D -- 成功 --> F[建立 WebSocket 连接并订阅 OnJsonApiEvent];
+    F --> G[主动查询一次当前状态, 同步UI];
+    F --> H{接收客户端事件推送};
+    H -- "gameflow-phase 变化" --> I[更新阶段显示];
+    I --> H;
+    H -- "ready-check 更新" --> J{state 为 InProgress?};
+    J -- 否 --> H;
+    J -- 是 --> K{不在冷却期且未调度过?};
+    K -- 否 --> H;
+    K -- 是 --> L[延迟N秒调度接受];
+    L --> M{仍处于 ReadyCheck?};
+    M -- 否 --> N[跳过: 对局已取消或已接受];
+    M -- 是 --> O[发送"接受匹配"请求];
+    O --> P{接受是否成功?};
+    P -- 是 --> Q[记录成功日志, 更新冷却时间];
+    P -- 否 --> R[记录失败日志];
 
-    G --> I{检查游戏状态};
-    I -- "ReadyCheck" (找到对局) --> J{是否在冷却期?};
-    I -- 其他状态 --> |延迟1秒| G;
-
-    J -- 否 --> K[记录日志并延迟N秒];
-    J -- 是 --> |延迟1秒| G;
-
-    K --> L{程序是否仍在运行?};
-    L -- 是 --> M[发送"接受匹配"请求];
-    L -- 否 --> N[线程结束];
-
-    M --> O{接受是否成功?};
-    O -- 是 --> P[记录成功日志, 更新冷却时间];
-    O -- 否 --> Q[记录失败日志];
-    P --> |延迟1秒| G;
-    Q --> |延迟1秒| G;
+    F -- 连接断开 --> S[重新获取凭据并重连];
+    S --> D;
 
     subgraph GUI交互
-        R[用户操作开关] --> S{开启/关闭?};
-        S -- 开启 --> E;
-        S -- 关闭 --> T[停止监听线程];
-        T --> N;
+        T[用户操作开关] --> U{开启/关闭?};
+        U -- 开启 --> C;
+        U -- 关闭 --> V[停止监听线程并关闭 WebSocket];
     end
 ```
 
@@ -90,26 +93,27 @@ graph TD
     -   此方式无需管理员权限，且比 `WMIC` 更快、更可靠。
     -   如果获取失败（通常是因为客户端未运行），程序会等待5秒后重试。
 
-3.  **监控循环**:
-    -   成功获取凭据后，线程进入一个 `while self.is_running` 的循环。
-    -   **检查游戏状态**: 每秒调用 `check_game_status()` 函数，向 `https://127.0.0.1:{port}/lol-gameflow/v1/session` 发送 GET 请求，获取当前的游戏阶段 (如 `Lobby`, `Matchmaking`, `ReadyCheck` 等)。
-    -   **更新UI**: 将获取到的状态通过 `root.after()` 方法安全地传递给主线程，更新界面上的状态标签。
-    -   **判断是否接受**:
-        -   如果游戏状态为 `ReadyCheck`，表示匹配已找到，等待玩家确认。
-        -   程序会检查距离上次成功接受是否已超过10秒（`last_accepted` 冷却时间），以防止因网络延迟等问题重复发送接受请求。
-        -   确认可以接受后，程序先等待用户设定的延迟时间 (`self.delay`)。
-        -   延迟结束后，调用 `accept_match()` 函数。
+3.  **事件监听 (WebSocket)**:
+    -   成功获取凭据后，线程调用 `run_websocket()` 连接 `wss://127.0.0.1:{port}/`，握手时携带与 REST 相同的 Basic Auth 头，并声明 `wamp` 子协议。
+    -   连接建立后发送 `[5, "OnJsonApiEvent"]` 订阅所有 LCU 接口事件。
+    -   因为 WebSocket 只推送状态的变化，连接建立后会主动通过 REST 查询一次当前状态（`/lol-gameflow/v1/session` 与 `/lol-matchmaking/v1/ready-check`）同步 UI。
+    -   事件消息在 `on_ws_message()` 中解析，并通过 `root.after()` 分发到主线程处理：
+        -   `/lol-gameflow/v1/gameflow-phase`: 游戏阶段 (如 `Lobby`, `Matchmaking`, `ReadyCheck` 等) 变化，更新状态标签。
+        -   `/lol-matchmaking/v1/ready-check`: 匹配确认状态变化。当 `state` 为 `InProgress`（匹配已找到）且满足条件时，调度自动接受：
+            -   距离上次成功接受已超过10秒（`last_accepted` 冷却时间），防止重复接受；
+            -   `accept_scheduled` 标志为 `False`，防止同一局重复调度。
 
 4.  **接受对局**:
-    -   `accept_match()` 函数向 `https://127.0.0.1:{port}/lol-matchmaking/v1/ready-check/accept` 发送一个 `POST` 请求。
-    -   这个请求体为空，但必须包含正确的认证头。
-    -   如果请求成功 (HTTP 状态码为 204 No Content)，则认为接受成功，记录日志并更新 `last_accepted` 时间戳。
-    -   如果失败，则记录失败日志。
+    -   延迟接受通过 `root.after(delay * 1000, do_accept)` 在主线程调度，监听线程在等待期间保持畅通，不阻塞后续事件。
+    -   `do_accept()` 先复查当前阶段是否仍为 `ReadyCheck`（延迟期间对局可能已被取消），确认后再调用 `accept_match()`。
+    -   `accept_match()` 通过 `lcu_request` 向 `https://127.0.0.1:{port}/lol-matchmaking/v1/ready-check/accept` 发送一个空的 `POST` 请求（需包含正确的认证头）。
+    -   如果请求成功 (HTTP 状态码为 204 No Content)，则认为接受成功，记录日志并更新 `last_accepted` 时间戳；如果失败，则记录失败日志。
 
 5.  **连接维持与断线重连**:
-    -   程序包含一个 `check_client_connection` 定时任务，每5秒尝试向客户端发送一个简单请求 (`/riotclient/app-name`)。
-    -   如果请求失败，说明客户端可能已关闭或重启。程序会自动尝试重新获取客户端的端口和令牌，以实现断线重连。
+    -   监听线程的循环在每次连接前重新获取客户端凭据（客户端重启会更换端口和令牌）。
+    -   `run_forever()` 启用了心跳（每 10 秒 ping、5 秒超时），连接失效（客户端关闭、网络异常）最多约 15 秒内被感知，`run_forever` 随即返回。
+    -   连接断开后，线程在 2 秒后重新获取凭据并重连，实现断线重连。
 
 6.  **停止与退出**:
-    -   当用户通过 GUI 关闭开关时，`self.is_running` 标志位被设为 `False`，后台监控循环将在下一次迭代时自然退出。
+    -   当用户通过 GUI 关闭开关时，`self.is_running` 标志位被设为 `False`，并主动调用 `WebSocketApp.close()` 关闭连接，使监听线程尽快退出。
     -   关闭窗口时，`tkinter` 的 `mainloop` 结束，整个程序退出。由于后台线程是守护线程，它会随主程序的退出而结束。
