@@ -15,7 +15,7 @@
 3.  **LCU API 交互模块**: 负责构建 HTTPS 请求，与 LCU API 进行安全通信（统一的 `lcu_request` 封装），以获取游戏状态并发送“接受对局”指令。
 4.  **WebSocket 事件监听模块**: 一个独立的后台线程，与客户端建立 WebSocket (WAMP) 连接，订阅 `OnJsonApiEvent` 事件，实时接收游戏阶段与匹配确认状态的变化，并在检测到对局时调度接受逻辑。
 5.  **断线重连机制**: WebSocket 断开后，监听线程自动重新获取客户端凭据并重建连接；连接建立后主动查询一次当前状态完成同步。
-6.  **对局记录查重模块**: 从主窗口按钮弹出的独立窗口，通过 LCU 接口获取当前召唤师近期对局列表与逐局详情，统计所有同场玩家（含队友与对手）的重复出现情况，以表格高亮展示。
+6.  **对局记录查重模块**: 从主窗口按钮弹出的独立窗口，基于客户端“最近一起游戏”的同场记录统计近期玩家（含队友与对手）的重复出现情况，以表格高亮展示。
 
 ## 3. 核心技术栈
 
@@ -121,7 +121,8 @@ graph TD
 
 7.  **对局记录查重**:
     -   主窗口点击"对局记录查重"按钮弹出独立窗口 (`MatchHistoryWindow`)，打开后自动开始分析。
-    -   后台线程依次请求 `/lol-summoner/v1/current-summoner`（识别"自己"）、`/lol-match-history/v1/products/lol/{puuid}/matches?start=0&count={N}`（对局列表）以及逐局的 `/lol-match-history/v1/gameId/{gameId}`（详情）。
-    -   从每局详情的 `participantIdentities`（玩家唯一标识，优先 puuid）与 `participants`（所属队伍）中，统计每位玩家的出现次数、同队/对面次数及出现局次（模式 + 时间），自己不计入结果。
+    -   当前国服客户端的 LCU 不开放逐局详情接口（`/lol-match-history/v1/gameId/...` 等均返回 404），对局列表接口每局也只包含自己一人的身份信息，因此数据来源为客户端"最近一起游戏"面板所用的 `/lol-match-history/v1/recently-played-summoners`（实测约返回最近 20 局的同场记录，含队友与对手的 puuid、Riot ID、所在队伍与时间；需先请求过完整对局列表，客户端才会填充完整数据）。
+    -   后台线程依次请求 `/lol-summoner/v1/current-summoner`（识别并排除"自己"）、`/lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex=19`（确定每局自己的队伍与队列模式，用于同队/对面判定与展示）以及最近同场玩家记录。
+    -   玩家以 puuid 为唯一标识（缺失时退回 summonerId / 名字），显示名使用 Riot ID（`gameName#tagLine`）；统计每位玩家的出现次数、同队/对面次数及出现局次（模式 + 本地时间）。
     -   工作线程的进度与结果通过线程安全队列 (`queue.Queue`) 交给主线程的 100ms 轮询任务渲染，所有 Tk 操作均在主线程执行，避免跨线程操作 Tk 控件。
     -   出现次数大于 1 的玩家视为"重复出现"，在结果表格中以黄色高亮。
