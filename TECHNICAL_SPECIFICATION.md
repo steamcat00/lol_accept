@@ -15,7 +15,7 @@
 3.  **LCU API 交互模块**: 负责构建 HTTPS 请求，与 LCU API 进行安全通信（统一的 `lcu_request` 封装），以获取游戏状态并发送“接受对局”指令。
 4.  **WebSocket 事件监听模块**: 一个独立的后台线程，与客户端建立 WebSocket (WAMP) 连接，订阅 `OnJsonApiEvent` 事件，实时接收游戏阶段与匹配确认状态的变化，并在检测到对局时调度接受逻辑。
 5.  **断线重连机制**: WebSocket 断开后，监听线程自动重新获取客户端凭据并重建连接；连接建立后主动查询一次当前状态完成同步。
-6.  **对局记录查重模块**: 从主窗口按钮弹出的独立窗口，基于客户端“最近一起游戏”的同场记录统计近期玩家（含队友与对手）的重复出现情况，以表格高亮展示。
+6.  **对局记录查重模块**: 从主窗口按钮弹出的独立窗口，通过 League Edge 战绩服务获取逐局完整名单，统计近期同场玩家（含队友与对手）的重复出现情况，以表格高亮展示。
 
 ## 3. 核心技术栈
 
@@ -34,6 +34,9 @@
     -   LCU 在同一端口同一 Token 上开放了 WebSocket (WAMP 协议) 端点 `wss://127.0.0.1:{port}/`。
     -   连接建立后发送 WAMP 订阅指令 `[5, "OnJsonApiEvent"]`，即可实时接收所有 LCU 接口的事件推送（消息格式为 `[0, "OnJsonApiEvent", {"uri": ..., "eventType": ..., "data": ...}]`），彻底替代秒级轮询。
     -   使用 `WebSocketApp.run_forever()` 维持连接，并启用心跳（10 秒间隔 ping、5 秒超时）以尽快感知死连接。
+-   **League Edge 战绩服务**: `edge_request()` 封装 (标准库 `urllib`)
+    -   腾讯超级服的逐局完整名单不在 LCU 接口内，需通过客户端配置中的 League Edge 服务（`match-history-query`）获取。
+    -   认证使用 LCU `/entitlements/v1/token` 返回的 `accessToken`（Bearer Token）；服务地址从 `/lol-client-config/v3/client-config/lol` 配置的 `league_edge.url` 动态读取。
 -   **安全与加密**:
     -   `ssl`: LCU API 使用自签名 SSL 证书，因此在发送请求时，需要使用 `ssl` 模块创建一个不验证证书的上下文，以避免握手失败。
     -   `base64`: LCU API 的认证方式是 HTTP Basic Auth。需要将 `riot:{token}` 这个字符串编码为 Base64，并放入 `Authorization` 请求头中。
@@ -121,8 +124,11 @@ graph TD
 
 7.  **对局记录查重**:
     -   主窗口点击"对局记录查重"按钮弹出独立窗口 (`MatchHistoryWindow`)，打开后自动开始分析。
-    -   当前国服客户端的 LCU 不开放逐局详情接口（`/lol-match-history/v1/gameId/...` 等均返回 404），对局列表接口每局也只包含自己一人的身份信息，因此数据来源为客户端"最近一起游戏"面板所用的 `/lol-match-history/v1/recently-played-summoners`（实测约返回最近 20 局的同场记录，含队友与对手的 puuid、Riot ID、所在队伍与时间；需先请求过完整对局列表，客户端才会填充完整数据）。
-    -   后台线程依次请求 `/lol-summoner/v1/current-summoner`（识别并排除"自己"）、`/lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex=19`（确定每局自己的队伍与队列模式，用于同队/对面判定与展示）以及最近同场玩家记录。
-    -   玩家以 puuid 为唯一标识（缺失时退回 summonerId / 名字），显示名使用 Riot ID（`gameName#tagLine`）；统计每位玩家的出现次数、同队/对面次数及出现局次（模式 + 本地时间）。
+    -   腾讯超级服的逐局完整名单不在 LCU 接口内（`/lol-match-history/v1/gameId/...` 等详情接口均返回 404，对局列表接口每局也只包含自己一人的身份信息，且 `/lol-match-history/v1/recently-played-summoners` 返回的是去重后的玩家清单而非逐场记录），而是通过客户端配置中的 League Edge 服务 (`match-history-query`) 获取：
+        -   认证：Bearer Token 使用 LCU `/entitlements/v1/token` 返回的 `accessToken`；
+        -   服务地址：从 LCU `/lol-client-config/v3/client-config/lol` 配置的 `league_edge.url` 动态读取（随平台变化，如 `https://hn1-k8s-sgp.lol.qq.com:21019`）；
+        -   对局列表：`/match-history-query/v1/products/lol/player/{puuid}?startIndex=0&count={N}&tagsQueryType=AND`，返回 `HN1_{gameId}` 格式的 matchId 数组（实时，含最新对局）；
+        -   单局详情：`/match-history-query/v1/products/lol/{matchId}/SUMMARY`，返回完整记分板（`json.participants` 含全部 10 名玩家的 puuid、Riot ID、summonerId、队伍、英雄、KDA 等）。
+    -   玩家以 puuid 为唯一标识（缺失时退回 summonerId / 名字），显示名使用与游戏内一致的 `riotIdGameName`（此版本 `summonerName` 为空）；先定位"自己"所在队伍再统计其余玩家，自己不计入结果。
     -   工作线程的进度与结果通过线程安全队列 (`queue.Queue`) 交给主线程的 100ms 轮询任务渲染，所有 Tk 操作均在主线程执行，避免跨线程操作 Tk 控件。
     -   出现次数大于 1 的玩家视为"重复出现"，在结果表格中以黄色高亮。

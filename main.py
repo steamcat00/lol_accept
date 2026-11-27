@@ -3,7 +3,6 @@ import re
 import base64
 import json
 import queue
-import datetime
 import time
 import urllib.request
 import urllib.error
@@ -137,22 +136,47 @@ def accept_match(port, token):
         print(f"接受匹配失败，状态码: {status}")
     return False
 
-def format_iso_time_local(iso_str):
-    """将 ISO 8601 UTC 时间字符串转换为本地时间 'MM-DD HH:MM'，失败返回 '?'"""
-    if not iso_str:
-        return '?'
-    dt = None
-    for fmt in ('%Y-%m-%dT%H:%M:%S.%fZ', '%Y-%m-%dT%H:%M:%SZ'):
+def edge_request(edge_host, access_token, method, path, timeout=15):
+    """
+    向 League Edge 战绩服务（腾讯超级服）发送请求，返回 (HTTP状态码, 解析后的JSON)。
+
+    认证方式为 HTTP Bearer + entitlements accessToken（通过 LCU 的
+    /entitlements/v1/token 获取）；该服务使用自签名/内部证书，不验证SSL。
+    """
+    try:
+        url = f"{edge_host}{path}"
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+
+        request = urllib.request.Request(url, method=method)
+        request.add_header('Authorization', f'Bearer {access_token}')
+        request.add_header('Accept', 'application/json')
+        response = urllib.request.urlopen(request, context=context, timeout=timeout)
+        raw = response.read()
         try:
-            dt = datetime.datetime.strptime(iso_str, fmt)
-            break
-        except ValueError:
-            continue
-    if dt is None:
-        return '?'
-    # 字符串为 UTC 时间，先补时区再转本地
-    dt = dt.replace(tzinfo=datetime.timezone.utc)
-    return time.strftime('%m-%d %H:%M', time.localtime(dt.timestamp()))
+            data = json.loads(raw.decode('utf-8')) if raw else None
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        return response.status, data
+
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return None, None
+
+def find_dict_key_values(obj, key):
+    """在任意嵌套的字典/列表结构中查找指定键名，返回所有匹配值的列表"""
+    found = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                found.append(v)
+            found.extend(find_dict_key_values(v, key))
+    elif isinstance(obj, list):
+        for v in obj:
+            found.extend(find_dict_key_values(v, key))
+    return found
 
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
@@ -617,6 +641,12 @@ class MatchHistoryWindow:
         setting_frame = ttk.Frame(main_frame)
         setting_frame.pack(fill=tk.X, pady=(0, 8))
 
+        ttk.Label(setting_frame, text="分析局数:").pack(side=tk.LEFT)
+        self.count_var = tk.StringVar(value="20")
+        self.count_spin = ttk.Spinbox(setting_frame, from_=5, to=50, increment=5,
+                                      textvariable=self.count_var, width=6)
+        self.count_spin.pack(side=tk.LEFT, padx=(5, 15))
+
         self.analyze_button = ttk.Button(setting_frame, text="开始分析", command=self.start_analysis)
         self.analyze_button.pack(side=tk.LEFT)
 
@@ -660,7 +690,7 @@ class MatchHistoryWindow:
 
         # 说明
         ttk.Label(main_frame,
-                  text="说明: 数据来自客户端的“最近一起游戏”同场记录（约最近 20 局，含队友与对手），"
+                  text="说明: 数据来自官方战绩服务（League Edge），统计与你同场的玩家（含队友与对手），"
                        "出现次数大于 1（黄色行）即重复出现的玩家。",
                   foreground='#888888', wraplength=750).pack(anchor=tk.W, pady=(6, 0))
 
@@ -670,18 +700,25 @@ class MatchHistoryWindow:
         if not self.port or not self.token:
             messagebox.showwarning("提示", "尚未获取到客户端信息，请确保英雄联盟客户端正在运行!", parent=self.window)
             return
+        try:
+            count = int(self.count_var.get())
+        except ValueError:
+            messagebox.showwarning("输入错误", "分析局数必须是数字!", parent=self.window)
+            return
+        count = max(5, min(50, count))
 
         self.fetching = True
         self.analyze_button.config(state=tk.DISABLED)
+        self.count_spin.config(state=tk.DISABLED)
         self.summary_var.set("")
         self.tree.delete(*self.tree.get_children())
         self.event_queue.put(('progress', "正在获取召唤师信息..."))
 
         # 在后台线程中执行网络请求，避免卡住界面
-        threading.Thread(target=self.analysis_worker, daemon=True).start()
+        threading.Thread(target=self.analysis_worker, args=(count,), daemon=True).start()
 
-    def analysis_worker(self):
-        """后台线程：获取最近同场玩家记录并统计重复情况（结果经事件队列交主线程渲染）"""
+    def analysis_worker(self, count):
+        """后台线程：通过 League Edge 逐局获取对局名单并统计玩家重复情况（结果经事件队列交主线程渲染）"""
         try:
             # 1. 当前召唤师信息（用于识别并排除"自己"）
             status, me = lcu_request(self.port, self.token, 'GET', '/lol-summoner/v1/current-summoner')
@@ -689,97 +726,100 @@ class MatchHistoryWindow:
                 self.event_queue.put(('error', "无法获取当前召唤师信息，请确保客户端正在运行并已登录"))
                 return
             my_puuid = me['puuid']
-            my_summoner_id = me.get('summonerId')
 
-            # 2. 自己的对局列表：确定每局自己的队伍与模式（同队/对面判定与展示的依据）。
-            #    此接口在当前客户端版本下每局只包含自己的身份信息，且不支持 start/count 参数
-            status, history = lcu_request(
-                self.port, self.token, 'GET',
-                f'/lol-match-history/v1/products/lol/{my_puuid}/matches?begIndex=0&endIndex=19')
-            my_games = {}
-            if status == 200 and isinstance(history, dict):
-                for game in (history.get('games') or {}).get('games') or []:
-                    if not isinstance(game, dict) or game.get('gameId') is None:
-                        continue
-                    team_of = {}
-                    for participant in game.get('participants') or []:
-                        if isinstance(participant, dict):
-                            team_of[participant.get('participantId')] = participant.get('teamId')
-                    my_team = None
-                    for ident in game.get('participantIdentities') or []:
-                        if not isinstance(ident, dict):
-                            continue
-                        player = ident.get('player') or {}
-                        if ((my_puuid and player.get('puuid') == my_puuid)
-                                or (my_summoner_id is not None
-                                    and str(player.get('summonerId')) == str(my_summoner_id))):
-                            my_team = team_of.get(ident.get('participantId'))
-                    mode = self.QUEUE_NAMES.get(game.get('queueId'), f"模式{game.get('queueId')}")
-                    my_games[game['gameId']] = {'my_team': my_team, 'mode': mode}
-
-            # 3. 最近同场玩家记录（客户端"最近一起游戏"面板的数据源，实测约返回最近 20 局的同场记录；
-            #    需先请求过完整对局列表，客户端才会填充完整数据）
-            self.event_queue.put(('progress', "正在获取最近同场玩家记录..."))
-            status, entries = lcu_request(
-                self.port, self.token, 'GET', '/lol-match-history/v1/recently-played-summoners')
-            if status != 200 or not isinstance(entries, list):
-                self.event_queue.put(('error', f"无法获取最近同场玩家记录 (HTTP {status})"))
+            # 2. 战绩服务凭据与地址：
+            #    腾讯超级服的逐局名单不在 LCU 接口内（详情接口均 404），客户端通过
+            #    League Edge 服务（match-history-query）获取，认证使用 entitlements accessToken
+            status, ent = lcu_request(self.port, self.token, 'GET', '/entitlements/v1/token')
+            access_token = ent.get('accessToken') if isinstance(ent, dict) else None
+            if status != 200 or not access_token:
+                self.event_queue.put(('error', f"无法获取战绩服务凭据 (HTTP {status})"))
+                return
+            status, config = lcu_request(self.port, self.token, 'GET',
+                                         '/lol-client-config/v3/client-config/lol', timeout=10)
+            hosts = find_dict_key_values(config, 'league_edge') if isinstance(config, dict) else []
+            edge_host = None
+            for item in hosts:
+                if isinstance(item, dict) and item.get('url'):
+                    edge_host = item['url']
+                    break
+            if not edge_host:
+                self.event_queue.put(('error', "无法从客户端配置中获取战绩服务地址"))
                 return
 
+            # 3. 对局列表（返回 HN1_xxx 格式的 matchId 数组，实时、含最新对局）
+            status, match_ids = edge_request(
+                edge_host, access_token, 'GET',
+                f'/match-history-query/v1/products/lol/player/{my_puuid}'
+                f'?startIndex=0&count={count}&tagsQueryType=AND')
+            if status != 200 or not isinstance(match_ids, list):
+                self.event_queue.put(('error', f"无法获取对局列表 (HTTP {status})"))
+                return
+
+            # 4. 逐局获取 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
             players = {}
-            games_covered = set()
-            for entry in entries:
+            parsed = 0
+            total = len(match_ids)
+            for idx, match_id in enumerate(match_ids):
                 if self.closed:
                     return
-                if not isinstance(entry, dict):
+                self.event_queue.put(('progress', f"正在获取对局 {idx + 1}/{total} ..."))
+                status, detail = edge_request(
+                    edge_host, access_token, 'GET',
+                    f'/match-history-query/v1/products/lol/{match_id}/SUMMARY')
+                if status != 200 or not isinstance(detail, dict):
+                    continue  # 单局失败不影响整体分析
+                match = detail.get('json')
+                if not isinstance(match, dict):
                     continue
+                parsed += 1
 
-                puuid = entry.get('puuid')
-                summoner_id = entry.get('summonerId')
+                # 本局的时间与模式
+                created = match.get('gameCreation')
+                if created and created > 10 ** 12:  # 毫秒时间戳转秒
+                    created /= 1000.0
+                when = time.strftime('%m-%d %H:%M', time.localtime(created)) if created else '?'
+                mode = self.QUEUE_NAMES.get(match.get('queueId'), f"模式{match.get('queueId')}")
+                game_label = f"{mode} {when}"
 
-                # 排除自己
-                if ((my_puuid and puuid == my_puuid)
-                        or (my_summoner_id is not None
-                            and str(summoner_id) == str(my_summoner_id))):
-                    continue
+                # 第一遍：先定位"自己"所在队伍（自己在列表中的位置不固定）
+                participants = [p for p in match.get('participants') or [] if isinstance(p, dict)]
+                my_team = None
+                for participant in participants:
+                    if my_puuid and participant.get('puuid') == my_puuid:
+                        my_team = participant.get('teamId')
+                        break
 
-                # 玩家显示名：此版本下 summonerName 为空，用 Riot ID（gameName#tagLine）
-                display_name = entry.get('summonerName') or ''
-                game_name = entry.get('gameName') or ''
-                tag_line = entry.get('tagLine') or ''
-                if not display_name:
-                    display_name = f"{game_name}#{tag_line}" if game_name and tag_line else game_name
+                # 第二遍：统计其他玩家（含队友与对手）
+                for participant in participants:
+                    puuid = participant.get('puuid')
+                    team_id = participant.get('teamId')
 
-                # 以 puuid 优先作为唯一标识，缺失时退回 summonerId / 名字
-                key = puuid or summoner_id or display_name or None
-                if key is None:
-                    continue
-                if not display_name:
-                    display_name = str(key)
+                    # 识别并排除"自己"
+                    if my_puuid and puuid == my_puuid:
+                        continue
 
-                # 自己在该局的队伍：用于判定同队/对面
-                info = my_games.get(entry.get('gameId'))
-                my_team = info.get('my_team') if info else None
-                entry_team = entry.get('teamId')
-                is_ally = (entry_team is not None and my_team is not None and entry_team == my_team)
-                is_enemy = (entry_team is not None and my_team is not None and entry_team != my_team)
+                    # 以 puuid 优先作为唯一标识，缺失时退回 summonerId / 名字
+                    key = puuid or participant.get('summonerId') or participant.get('riotIdGameName')
+                    if key is None:
+                        continue
+                    # 显示名与游戏内一致（riotIdGameName），此版本 summonerName 为空
+                    name = participant.get('riotIdGameName') or participant.get('summonerName') or ''
+                    if not name:
+                        name = str(key)
+                    stat = players.setdefault(key, {
+                        'name': name, 'count': 0, 'ally': 0, 'enemy': 0, 'games': []
+                    })
+                    is_ally = (my_team is not None and team_id is not None and team_id == my_team)
+                    is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
+                    stat['count'] += 1
+                    if is_ally:
+                        stat['ally'] += 1
+                    elif is_enemy:
+                        stat['enemy'] += 1
+                    stat['games'].append(game_label)
 
-                mode = info.get('mode') if info else '?'
-                when = format_iso_time_local(entry.get('gameCreationDate'))
-                game_label = f"{mode} {when}" if info else when
-
-                stat = players.setdefault(key, {
-                    'name': display_name, 'count': 0, 'ally': 0, 'enemy': 0, 'games': []
-                })
-                stat['count'] += 1
-                if is_ally:
-                    stat['ally'] += 1
-                elif is_enemy:
-                    stat['enemy'] += 1
-                stat['games'].append(game_label)
-                games_covered.add(entry.get('gameId'))
-
-            self.event_queue.put(('render', (players, len(games_covered), len(entries))))
+            self.event_queue.put(('render', (players, parsed)))
         finally:
             self.event_queue.put(('finished', None))
 
@@ -803,12 +843,10 @@ class MatchHistoryWindow:
         if not self.closed:
             self.window.after(100, self._poll_queue)
 
-    def render_result(self, players, games_count, entry_count):
+    def render_result(self, players, parsed):
         """渲染统计结果（主线程）"""
         dup_count = sum(1 for s in players.values() if s['count'] > 1)
-        self.summary_var.set(
-            f"同场记录 {entry_count} 条 | 覆盖 {games_count} 局 | "
-            f"遇到 {len(players)} 位玩家 | {dup_count} 位重复出现")
+        self.summary_var.set(f"共分析 {parsed} 局 | 遇到 {len(players)} 位玩家 | {dup_count} 位重复出现")
 
         self.tree.delete(*self.tree.get_children())
         for stat in sorted(players.values(), key=lambda s: (-s['count'], s['name'])):
@@ -817,11 +855,12 @@ class MatchHistoryWindow:
             tags = ('dup',) if stat['count'] > 1 else ()
             self.tree.insert('', tk.END, values=values, tags=tags)
 
-        self._set_progress("分析完成" if entry_count else "暂无同场记录")
+        self._set_progress("分析完成" if parsed else "没有可分析的对局记录")
 
     def analysis_finished(self):
         self.fetching = False
         self.analyze_button.config(state=tk.NORMAL)
+        self.count_spin.config(state=tk.NORMAL)
 
     def on_close(self):
         self.closed = True
