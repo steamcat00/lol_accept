@@ -2,6 +2,7 @@ import subprocess
 import re
 import base64
 import json
+import queue
 import time
 import urllib.request
 import urllib.error
@@ -151,7 +152,7 @@ class LolAutoAcceptGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("LOL 自动接受匹配")
-        self.root.geometry("500x450")
+        self.root.geometry("500x490")
         self.root.resizable(False, False)
 
         # 设置窗口图标和任务栏图标
@@ -172,6 +173,7 @@ class LolAutoAcceptGUI:
         self.gameflow_phase = 'None'  # 最近一次收到的游戏阶段
         self.ready_check_state = None  # 最近一次收到的准备确认状态
         self.accept_scheduled = False  # 是否已调度本次匹配的延迟接受
+        self.match_history_window = None  # 对局记录查重窗口
 
         # 状态映射
         self.status_mapping = {
@@ -272,6 +274,12 @@ class LolAutoAcceptGUI:
 
         # 绑定开关事件
         self.switch_scale.configure(command=self.toggle_auto_accept)
+
+        # 工具入口
+        tool_frame = ttk.Frame(main_frame)
+        tool_frame.pack(fill=tk.X, pady=(0, 15))
+
+        ttk.Button(tool_frame, text="对局记录查重", command=self.open_match_history_window).pack(fill=tk.X)
 
         # 日志显示框架
         log_frame = ttk.LabelFrame(main_frame, text="运行日志", padding="10", style='Section.TLabelframe')
@@ -528,6 +536,261 @@ class LolAutoAcceptGUI:
             self.last_accepted = time.time()
         else:
             self.log_message("接受匹配失败!")
+
+    def open_match_history_window(self):
+        """打开对局记录查重窗口"""
+        if self.match_history_window is not None and self.match_history_window.winfo_exists():
+            self.match_history_window.lift()
+            self.match_history_window.focus_force()
+            return
+        if not self.port or not self.token:
+            self.log_message("对局记录查重：尚未获取到客户端信息，请确保客户端正在运行")
+            messagebox.showwarning("提示", "尚未连接到客户端，请确保英雄联盟客户端正在运行后再试!")
+            return
+        self.match_history_window = MatchHistoryWindow(self.root, self.port, self.token)
+
+class MatchHistoryWindow:
+    """对局记录查重窗口：分析近期对局中玩家重复出现的情况"""
+
+    # 常见队列模式名称映射（queueId -> 显示名），未覆盖的显示"模式{ID}"
+    QUEUE_NAMES = {
+        400: '匹配', 410: '匹配', 420: '单双排', 430: '匹配', 440: '灵活排',
+        450: '大乱斗', 900: 'URF', 1020: '轮换', 1090: '克隆', 1200: '闪击战',
+        1300: '云顶', 1400: '终极闪击', 1700: '斗魂竞技场',
+    }
+
+    def __init__(self, master, port, token):
+        self.port = port
+        self.token = token
+        self.closed = False  # 窗口是否已关闭（工作线程据此中止）
+        self.fetching = False  # 是否正在分析
+        self.event_queue = queue.Queue()  # 工作线程 -> 主线程 的事件队列
+
+        self.window = tk.Toplevel(master)
+        self.window.title("对局记录查重")
+        self.window.geometry("780x520")
+        try:
+            self.window.iconbitmap(get_resource_path("res/zilean_transparent.ico"))
+        except Exception:
+            pass
+        self.window.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.build_ui()
+        self._poll_queue()  # 启动主线程轮询，处理工作线程的进度/结果
+        # 打开后自动开始分析
+        self.window.after(300, self.start_analysis)
+
+    def build_ui(self):
+        main_frame = ttk.Frame(self.window, padding="10")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+
+        # 分析设置
+        setting_frame = ttk.Frame(main_frame)
+        setting_frame.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(setting_frame, text="分析局数:").pack(side=tk.LEFT)
+        self.count_var = tk.StringVar(value="20")
+        self.count_spin = ttk.Spinbox(setting_frame, from_=5, to=50, increment=5,
+                                      textvariable=self.count_var, width=6)
+        self.count_spin.pack(side=tk.LEFT, padx=(5, 15))
+
+        self.analyze_button = ttk.Button(setting_frame, text="开始分析", command=self.start_analysis)
+        self.analyze_button.pack(side=tk.LEFT)
+
+        self.progress_var = tk.StringVar(value="")
+        ttk.Label(setting_frame, textvariable=self.progress_var,
+                  foreground='#666666').pack(side=tk.LEFT, padx=(15, 0))
+
+        # 汇总信息
+        self.summary_var = tk.StringVar(value="")
+        ttk.Label(main_frame, textvariable=self.summary_var,
+                  font=('Arial', 10, 'bold'), foreground='#333333').pack(anchor=tk.W, pady=(0, 8))
+
+        # 结果表格
+        tree_frame = ttk.Frame(main_frame)
+        tree_frame.pack(fill=tk.BOTH, expand=True)
+
+        columns = ('name', 'count', 'ally', 'enemy', 'games')
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings')
+        self.tree.heading('name', text='玩家')
+        self.tree.heading('count', text='出现次数')
+        self.tree.heading('ally', text='同队')
+        self.tree.heading('enemy', text='对面')
+        self.tree.heading('games', text='出现详情 (模式 时间)')
+        self.tree.column('name', width=140, anchor=tk.W)
+        self.tree.column('count', width=75, anchor=tk.CENTER)
+        self.tree.column('ally', width=55, anchor=tk.CENTER)
+        self.tree.column('enemy', width=55, anchor=tk.CENTER)
+        self.tree.column('games', width=400, anchor=tk.W)
+
+        ysb = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        xsb = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        ysb.grid(row=0, column=1, sticky='ns')
+        xsb.grid(row=1, column=0, sticky='ew')
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+
+        # 重复出现的玩家用黄色高亮
+        self.tree.tag_configure('dup', background='#fff3cd')
+
+        # 说明
+        ttk.Label(main_frame,
+                  text="说明: 统计近期对局中与你同场的玩家，出现次数大于 1（黄色行）即重复出现的玩家。",
+                  foreground='#888888', wraplength=750).pack(anchor=tk.W, pady=(6, 0))
+
+    def start_analysis(self):
+        if self.fetching or self.closed:
+            return
+        if not self.port or not self.token:
+            messagebox.showwarning("提示", "尚未获取到客户端信息，请确保英雄联盟客户端正在运行!", parent=self.window)
+            return
+        try:
+            count = int(self.count_var.get())
+        except ValueError:
+            messagebox.showwarning("输入错误", "分析局数必须是数字!", parent=self.window)
+            return
+        count = max(5, min(50, count))
+
+        self.fetching = True
+        self.analyze_button.config(state=tk.DISABLED)
+        self.count_spin.config(state=tk.DISABLED)
+        self.summary_var.set("")
+        self.tree.delete(*self.tree.get_children())
+        self.event_queue.put(('progress', "正在获取召唤师信息..."))
+
+        # 在后台线程中执行网络请求，避免卡住界面
+        threading.Thread(target=self.analysis_worker, args=(count,), daemon=True).start()
+
+    def analysis_worker(self, count):
+        """后台线程：逐局获取对局详情并统计玩家出现情况（结果经事件队列交主线程渲染）"""
+        try:
+            # 1. 当前召唤师信息（用于识别"自己"）
+            status, me = lcu_request(self.port, self.token, 'GET', '/lol-summoner/v1/current-summoner')
+            if status != 200 or not isinstance(me, dict) or not me.get('puuid'):
+                self.event_queue.put(('error', "无法获取当前召唤师信息，请确保客户端正在运行并已登录"))
+                return
+            my_puuid = me['puuid']
+            my_summoner_id = me.get('summonerId')
+
+            # 2. 对局列表
+            status, history = lcu_request(
+                self.port, self.token, 'GET',
+                f'/lol-match-history/v1/products/lol/{my_puuid}/matches?start=0&count={count}')
+            if status != 200 or not isinstance(history, dict) or not isinstance(history.get('matches'), list):
+                self.event_queue.put(('error', f"无法获取对局记录列表 (HTTP {status})"))
+                return
+            matches = history['matches']
+
+            # 3. 逐局获取详情，统计每个玩家（含队友与对手）的出现情况
+            players = {}
+            total = len(matches)
+            parsed = 0
+            for idx, match in enumerate(matches):
+                if self.closed:
+                    return
+                self.event_queue.put(('progress', f"正在分析对局 {idx + 1}/{total} ..."))
+                game_id = match.get('gameId')
+                status, detail = lcu_request(
+                    self.port, self.token, 'GET', f'/lol-match-history/v1/gameId/{game_id}')
+                if status != 200 or not isinstance(detail, dict):
+                    continue  # 单局失败不影响整体分析
+                parsed += 1
+
+                # 参与者编号 -> 队伍 (100 蓝 / 200 红)
+                team_of = {}
+                for participant in detail.get('participants') or []:
+                    if isinstance(participant, dict):
+                        team_of[participant.get('participantId')] = participant.get('teamId')
+
+                # 本局的时间与模式
+                created = match.get('gameCreation')
+                when = time.strftime('%m-%d %H:%M', time.localtime(created / 1000)) if created else '?'
+                mode = self.QUEUE_NAMES.get(match.get('queueId'), f"模式{match.get('queueId')}")
+                game_label = f"{mode} {when}"
+
+                my_team = None
+                for ident in detail.get('participantIdentities') or []:
+                    if not isinstance(ident, dict):
+                        continue
+                    player = ident.get('player') or {}
+                    pid = ident.get('participantId')
+
+                    # 识别"自己"
+                    if ((my_puuid and player.get('puuid') == my_puuid)
+                            or (my_summoner_id is not None
+                                and str(player.get('summonerId')) == str(my_summoner_id))):
+                        my_team = team_of.get(pid)
+                        continue
+
+                    # 以 puuid 优先作为唯一标识，缺失时退回 summonerId / 名字
+                    key = player.get('puuid') or player.get('summonerId') or player.get('summonerName')
+                    if key is None:
+                        continue
+                    name = player.get('summonerName') or player.get('name') or str(key)
+                    stat = players.setdefault(key, {
+                        'name': name, 'count': 0, 'ally': 0, 'enemy': 0, 'games': []
+                    })
+                    is_ally = (my_team is not None and team_of.get(pid) == my_team)
+                    stat['count'] += 1
+                    stat['ally' if is_ally else 'enemy'] += 1
+                    stat['games'].append(game_label)
+
+            self.event_queue.put(('render', (players, parsed)))
+        finally:
+            self.event_queue.put(('finished', None))
+
+    def _poll_queue(self):
+        """主线程轮询事件队列，保证所有 Tk 操作都在主线程执行"""
+        if self.closed:
+            return
+        try:
+            while True:
+                kind, payload = self.event_queue.get_nowait()
+                if kind == 'progress':
+                    self.progress_var.set(payload)
+                elif kind == 'render':
+                    self.render_result(*payload)
+                elif kind == 'error':
+                    self._show_error(payload)
+                elif kind == 'finished':
+                    self.analysis_finished()
+        except queue.Empty:
+            pass
+        if not self.closed:
+            self.window.after(100, self._poll_queue)
+
+    def render_result(self, players, parsed):
+        """渲染统计结果（主线程）"""
+        dup_count = sum(1 for s in players.values() if s['count'] > 1)
+        self.summary_var.set(f"共分析 {parsed} 局 | 遇到 {len(players)} 位玩家 | {dup_count} 位重复出现")
+
+        self.tree.delete(*self.tree.get_children())
+        for stat in sorted(players.values(), key=lambda s: (-s['count'], s['name'])):
+            values = (stat['name'], stat['count'], stat['ally'], stat['enemy'],
+                      '，'.join(stat['games']))
+            tags = ('dup',) if stat['count'] > 1 else ()
+            self.tree.insert('', tk.END, values=values, tags=tags)
+
+        self._set_progress("分析完成" if parsed else "没有可分析的对局记录")
+
+    def analysis_finished(self):
+        self.fetching = False
+        self.analyze_button.config(state=tk.NORMAL)
+        self.count_spin.config(state=tk.NORMAL)
+
+    def on_close(self):
+        self.closed = True
+        self.window.destroy()
+
+    def _set_progress(self, text):
+        self.progress_var.set(text)
+
+    def _show_error(self, message):
+        self._set_progress(message)
+        messagebox.showwarning("分析失败", message, parent=self.window)
+
 
 def main():
     root = tk.Tk()
