@@ -67,93 +67,75 @@ def create_auth_header(token):
         "Content-Type": "application/json"
     }
 
-def check_game_status(port, token):
+def lcu_request(port, token, method, path, timeout=5):
     """
-    检查游戏状态
+    向 LCU API 发送 HTTPS 请求，返回 (HTTP状态码, 解析后的JSON)。
+
+    - 状态码为 None 表示网络连接失败（客户端未运行/端口失效等）
+    - 无响应体或 JSON 解析失败时 data 为 None
     """
     try:
-        url = f"https://127.0.0.1:{port}/lol-gameflow/v1/session"
+        url = f"https://127.0.0.1:{port}{path}"
         headers = create_auth_header(token)
 
-        # 创建不验证SSL的请求上下文
+        # LCU使用自签名证书，创建不验证SSL的请求上下文
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
 
-        request = urllib.request.Request(url, headers=headers)
+        request = urllib.request.Request(url, headers=headers, method=method)
+        response = urllib.request.urlopen(request, context=context, timeout=timeout)
+        status = response.status
+        raw = response.read()
+        try:
+            data = json.loads(raw.decode('utf-8')) if raw else None
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        return status, data
 
-        response = urllib.request.urlopen(request, context=context, timeout=5)
-        data = json.loads(response.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return None, None
+
+def check_game_status(port, token):
+    """
+    检查游戏状态
+    """
+    status, data = lcu_request(port, token, 'GET', '/lol-gameflow/v1/session')
+    if status == 200 and isinstance(data, dict):
         return data.get('phase', 'None')
+    return 'None'
 
-    except urllib.error.URLError as e:
-        # print(f"URL错误: {e}")
-        return 'None'
-    except Exception as e:
-        # print(f"检查游戏状态时出错: {e}")
-        return 'None'
+def get_ready_check(port, token):
+    """
+    获取完整的 ready-check 数据（含 state、计时器等），失败返回 None
+    """
+    status, data = lcu_request(port, token, 'GET', '/lol-matchmaking/v1/ready-check')
+    if status == 200 and isinstance(data, dict):
+        return data
+    return None
 
 def check_ready_check_status(port, token):
     """
     检查是否处于准备确认状态
     """
-    try:
-        url = f"https://127.0.0.1:{port}/lol-matchmaking/v1/ready-check"
-        headers = create_auth_header(token)
-
-        # 创建不验证SSL的请求上下文
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-
-        request = urllib.request.Request(url, headers=headers)
-
-        response = urllib.request.urlopen(request, context=context, timeout=5)
-        data = json.loads(response.read().decode())
-        return data.get('state', 'None')
-
-    except urllib.error.URLError as e:
-        # print(f"URL错误: {e}")
-        return 'None'
-    except Exception as e:
-        # print(f"检查准备状态时出错: {e}")
-        return 'None'
+    data = get_ready_check(port, token)
+    return data.get('state', 'None') if data else 'None'
 
 def accept_match(port, token):
     """
     接受匹配
     """
-    try:
-        url = f"https://127.0.0.1:{port}/lol-matchmaking/v1/ready-check/accept"
-        headers = create_auth_header(token)
-
-        # 创建不验证SSL的请求上下文
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-
-        # 创建POST请求
-        request = urllib.request.Request(url, headers=headers, method='POST')
-
-        response = urllib.request.urlopen(request, context=context, timeout=5)
-
-        if response.status == 204:
-            print("成功接受匹配!")
-            return True
-        else:
-            print(f"接受匹配失败，状态码: {response.status}")
-            return False
-
-    except urllib.error.HTTPError as e:
-        if e.code == 204:
-            print("成功接受匹配!")
-            return True
-        else:
-            print(f"接受匹配失败，HTTP错误码: {e.code}")
-            return False
-    except Exception as e:
-        print(f"接受匹配时出错: {e}")
-        return False
+    status, _ = lcu_request(port, token, 'POST', '/lol-matchmaking/v1/ready-check/accept')
+    if status == 204:
+        print("成功接受匹配!")
+        return True
+    if status is None:
+        print("接受匹配失败：无法连接客户端")
+    else:
+        print(f"接受匹配失败，状态码: {status}")
+    return False
 
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
