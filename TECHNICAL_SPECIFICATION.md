@@ -134,3 +134,4 @@ graph TD
     -   结果以逐局列表呈现（`ttk.Treeview` 树形模式）：顶层每行为一局（模式 + 时间 + 我的胜负，胜利绿底 / 失败红底，默认折叠；"出现次数"列显示本局遇到的重复玩家数），双击展开显示双方玩家子行（先"己方（蓝/红方）"后"对方（红/蓝方）"，含灰色队伍分隔行），玩家子行带缩进。
     -   玩家子行显示：玩家名（自己带"（我）"后缀）、该局胜负、KDA、该玩家在分析范围内的出现次数/同队/对面次数；出现次数大于 1 的玩家视为"重复出现"，黄色高亮标注。汇总行含"我的战绩 W胜 L负"。
     -   胜负与 KDA 为防御式解析（`extract_win` / `extract_kda`，含 `normalize_win` 值归一化）：依次尝试 `participant.win` → `participant.stats.win` → `match.teams` 按 `teamId` 匹配，值兼容布尔/数值/字符串（'Win'/'true'/'1' 等）；KDA 需 kills/deaths/assists 三者均为非负数，字段缺失时对应单元格留空（胜负显示"未知"）。逐局名单与查重统计共用同一次并发 SUMMARY 请求，无新增网络开销。
+    -   重开对局用 `detect_remake` 单独识别（与游戏客户端一致显示"重开"，灰色底，不计入胜负汇总）：SUMMARY 中重开局全员 `gameEndedInEarlySurrender=True`（另有 `gameEndedInIGNBSurrender` / `teamEarlySurrendered` 等标志，均在参与者或其 `stats` 上防御式检测），兜底判定 `gameDuration` ≤ 300 秒（实测重开局仅 71 秒）；注意重开局 `endOfGameResult` 仍为 'GameComplete'、`win` 字段按队伍随意赋值，均不可作判据。

@@ -214,6 +214,29 @@ def extract_kda(participant):
         values.append(int(value))
     return "{}/{}/{}".format(*values)
 
+def detect_remake(match):
+    """判断对局是否为重开（early surrender / IGNB）。
+
+    实测（League Edge SUMMARY）：重开局全员 gameEndedInEarlySurrender=True（时长 71 秒），
+    而 endOfGameResult 仍为 'GameComplete'、win 字段按队伍随意赋值，均不可作判据；
+    兜底用时长：真实对局不可能在 5 分钟内结束，重开局仅 1-2 分钟。
+    """
+    participants = [p for p in match.get('participants') or [] if isinstance(p, dict)]
+    for participant in participants:
+        stats = participant.get('stats') if isinstance(participant.get('stats'), dict) else {}
+        for source in (participant, stats):
+            for key in ('gameEndedInEarlySurrender', 'gameEndedInIGNBSurrender',
+                        'teamEarlySurrendered', 'teamIGNBSurrendered'):
+                if source.get(key) is True:
+                    return True
+    duration = match.get('gameDuration')
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        if duration > 10 ** 5:  # 毫秒归一化为秒
+            duration /= 1000.0
+        if duration <= 300:
+            return True
+    return False
+
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
     # Nuitka onefile 模式：资源解压在临时目录，通过 sys._MEIPASS 或 sys.argv[0] 所在目录获取
@@ -742,9 +765,10 @@ class MatchHistoryWindow:
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
 
-        # 行配色：对局胜负绿/红，重复出现的玩家黄色高亮，队伍分隔行灰色
+        # 行配色：对局胜负绿/红（重开为灰色），重复出现的玩家黄色高亮，队伍分隔行灰色
         self.tree.tag_configure('win', background='#d4edda')
         self.tree.tag_configure('lose', background='#f8d7da')
+        self.tree.tag_configure('remake', background='#e2e3e5')
         self.tree.tag_configure('dup', background='#fff3cd')
         self.tree.tag_configure('team', background='#e9ecef', foreground='#666666')
 
@@ -753,7 +777,7 @@ class MatchHistoryWindow:
 
         # 说明
         ttk.Label(main_frame,
-                  text="说明: 数据来自官方战绩服务（League Edge），每行为一局（绿色=胜利，红色=失败），"
+                  text="说明: 数据来自官方战绩服务（League Edge），每行为一局（绿色=胜利，红色=失败，灰色=重开），"
                        "双击展开双方玩家；子行统计该玩家在分析范围内的出现次数（黄色行即重复出现的玩家）。",
                   foreground='#888888', wraplength=860).pack(anchor=tk.W, pady=(6, 0))
 
@@ -871,7 +895,13 @@ class MatchHistoryWindow:
                         # 本局胜负取自己的结果（extract_win 防御式解析，失败/未知单独标注）
                         my_win = extract_win(participant, match)
                         break
-                game_result = '胜利' if my_win else ('失败' if my_win is False else '未知')
+                # 重开局（early surrender/IGNB）不区分胜负，win 字段不可信，显示"重开"
+                is_remake = detect_remake(match)
+                if is_remake:
+                    my_win = None
+                    game_result = '重开'
+                else:
+                    game_result = '胜利' if my_win else ('失败' if my_win is False else '未知')
 
                 # 第二遍：构建逐局名单（含自己）并统计其他玩家（含队友与对手）
                 game_players = []
@@ -912,7 +942,7 @@ class MatchHistoryWindow:
                 games.append({
                     'mode': mode, 'when': when, 'label': game_label,
                     'result': game_result, 'my_win': my_win, 'my_team': my_team,
-                    'players': game_players,
+                    'is_remake': is_remake, 'players': game_players,
                 })
 
             self.event_queue.put(('render', (players, parsed, games)))
@@ -943,9 +973,13 @@ class MatchHistoryWindow:
         """渲染逐局列表（主线程）：顶层每行一局，双击展开双方玩家子行"""
         win_count = sum(1 for g in games if g['my_win'] is True)
         lose_count = sum(1 for g in games if g['my_win'] is False)
+        remake_count = sum(1 for g in games if g.get('is_remake'))
         dup_count = sum(1 for s in players.values() if s['count'] > 1)
-        self.summary_var.set(f"共分析 {parsed} 局 | 我的战绩 {win_count}胜{lose_count}负 | "
-                             f"遇到 {len(players)} 位玩家 | {dup_count} 位重复出现")
+        summary = f"共分析 {parsed} 局 | 我的战绩 {win_count}胜{lose_count}负"
+        if remake_count:
+            summary += f"（重开 {remake_count} 场不计）"
+        summary += f" | 遇到 {len(players)} 位玩家 | {dup_count} 位重复出现"
+        self.summary_var.set(summary)
 
         self.tree.delete(*self.tree.get_children())
         for game in games:
@@ -953,8 +987,14 @@ class MatchHistoryWindow:
             dup_in_game = sum(1 for p in game['players']
                               if not p['is_me'] and p['key'] in players
                               and players[p['key']]['count'] > 1)
-            game_tags = ('win',) if game['my_win'] is True else \
-                        (('lose',) if game['my_win'] is False else ())
+            if game.get('is_remake'):
+                game_tags = ('remake',)
+            elif game['my_win'] is True:
+                game_tags = ('win',)
+            elif game['my_win'] is False:
+                game_tags = ('lose',)
+            else:
+                game_tags = ()
             game_item = self.tree.insert('', tk.END, text=game['label'], open=False,
                                          values=(game['result'],
                                                  f"重复 {dup_in_game}" if dup_in_game else '',
@@ -984,7 +1024,9 @@ class MatchHistoryWindow:
                 ally = stat['ally'] if stat else ''
                 enemy = stat['enemy'] if stat else ''
                 display_name = p['name'] + ('（我）' if p['is_me'] else '')
-                result = '胜利' if p['win'] else ('失败' if p['win'] is False else '')
+                # 重开局全员显示"重开"；否则按该玩家本局胜负着色
+                result = '重开' if game.get('is_remake') else \
+                    ('胜利' if p['win'] else ('失败' if p['win'] is False else ''))
                 tags = ('dup',) if stat and stat['count'] > 1 else ()
                 self.tree.insert(game_item, tk.END, text=display_name, open=False,
                                  values=(result, count, ally, enemy, p['kda'] or ''),
