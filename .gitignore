@@ -28,3 +28,7 @@ dist/
 build/
 *.egg-info/
 *.zip
+
+# 掌盟真分凭据与缓存（等同登录凭据，禁止入库）
+mlol_cookie.txt
+mlol_area.json

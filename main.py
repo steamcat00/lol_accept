@@ -6,6 +6,7 @@ import queue
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 import ssl
 import sys
 import os
@@ -23,6 +24,11 @@ try:
     import websocket
 except ImportError:
     websocket = None
+
+try:
+    import webview  # pywebview：QQ 扫码登录的嵌入浏览器（Windows 走 WebView2）
+except ImportError:
+    webview = None
 
 def get_client_info():
     """
@@ -321,6 +327,168 @@ def format_score_text(score, badge):
         return ''
     return f"{score:.1f}" + (f" {badge}" if badge else '')
 
+# ============ QQ 扫码登录（获取掌盟真分 Cookie）与掌盟真分接口 ============
+# WeGame/掌盟官方评分（game_score/is_mvp/is_svp）需要 QQ 侧登录态；独立请求实测统一
+# 返回 1001。此处通过 pywebview 弹出嵌入浏览器登录 lol.qq.com（手机 QQ 扫码），
+# 捕获 QQ 侧 cookie 存入 mlol_cookie.txt，之后对局记录分析即可调掌盟接口拿真分。
+QQ_LOGIN_TIMEOUT_SECONDS = 300  # 扫码等待超时
+QQ_LOGIN_POLL_SECONDS = 2
+LOGIN_COOKIE_MARKERS = ('p_skey', 'skey')  # 出现即认为已登录（未登录时实测不存在）
+MLOL_DETAIL_URL = 'https://mlol.qt.qq.com/go/battle_info/get_battle_detail_h5'
+MLOL_AREA_MAX = 40  # area_id 扫描上限（电信+网通+全网络大区总数约 30 余个）
+
+def get_app_dir():
+    """可写数据目录：打包后为 exe 所在目录，开发时为源码目录。
+
+    注意不能用 get_resource_path（onefile 下指向解包临时目录，不可写）。"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+def get_cookie_path():
+    """掌盟真分 QQ Cookie 存放路径（等同登录凭据，已加入 .gitignore）"""
+    return os.path.join(get_app_dir(), 'mlol_cookie.txt')
+
+def load_qq_cookie():
+    try:
+        with open(get_cookie_path(), 'r', encoding='utf-8') as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+def _cookies_to_dict(simple_cookies):
+    """pywebview window.get_cookies() 返回 List[SimpleCookie]，拍平为 {name: value}"""
+    result = {}
+    for cookie in simple_cookies or []:
+        try:
+            for name, morsel in cookie.items():
+                if morsel.value is not None:
+                    result[name] = morsel.value
+        except Exception:
+            continue
+    return result
+
+def run_qq_cookie_login():
+    """弹出嵌入浏览器登录 lol.qq.com（手机 QQ 扫码），捕获 QQ 侧登录 Cookie 写入文件。
+
+    以独立子进程运行（main() 检测 --qq-login），避免 pywebview 事件循环混入 Tk 主线程；
+    窗口存活期间读 cookie（窗口销毁后 get_cookies 会失败）。成功保存后自动关窗，
+    未登录/超时/用户提前关闭则不写文件，由主程序提示。
+    """
+    if webview is None:
+        print("缺少 pywebview 库，无法打开登录窗口! 请执行: uv sync 或 pip install pywebview")
+        return
+    window = webview.create_window('QQ 扫码登录 - 英雄联盟官网', 'https://lol.qq.com/',
+                                   width=1000, height=720)
+
+    def poll():
+        deadline = time.time() + QQ_LOGIN_TIMEOUT_SECONDS
+        logged_in = False
+        while time.time() < deadline:
+            try:
+                names = _cookies_to_dict(window.get_cookies())
+            except Exception:
+                return  # 窗口已被用户关闭
+            if any(name in names for name in LOGIN_COOKIE_MARKERS):
+                logged_in = True
+                break
+            time.sleep(QQ_LOGIN_POLL_SECONDS)
+        if not logged_in:
+            try:
+                window.destroy()
+            except Exception:
+                pass
+            print("等待扫码超时（5 分钟），未保存 Cookie")
+            return
+        # 登录态出现：先抓 lol.qq.com 域（登录 cookie 落在这里），再切 qt.qq.com
+        # 抓掌盟目标域适用的 cookie，合并去重（后者优先）
+        merged = {}
+        try:
+            merged.update(_cookies_to_dict(window.get_cookies()))
+        except Exception:
+            pass
+        try:
+            window.load_url('https://qt.qq.com/')
+            time.sleep(3)  # 等跳转与 set-cookie 完成
+            merged.update(_cookies_to_dict(window.get_cookies()))
+        except Exception:
+            pass
+        if not merged:
+            print("登录成功但未能捕获任何 Cookie，请改用手动粘贴方式")
+            try:
+                window.destroy()
+            except Exception:
+                pass
+            return
+        with open(get_cookie_path(), 'w', encoding='utf-8') as f:
+            f.write('; '.join(f'{k}={v}' for k, v in sorted(merged.items())))
+        try:
+            window.destroy()
+        except Exception:
+            pass
+        print(f"Cookie 已保存（{len(merged)} 项），对局记录分析将使用掌盟真分")
+
+    webview.start(poll, window)
+
+def mlol_fetch_detail(cookie, area_id, game_id, start_time):
+    """调用掌盟对局详情接口，返回 (result_code, info)。
+
+    info 为 payload['data']['info']（含 match.my_team/opponent_team、win 等），
+    result_code 为业务码：0 成功；1001 登录态失效；其它为数据缺失/风控等。"""
+    try:
+        data = urllib.parse.urlencode({
+            'uuid': '', 'area_id': str(area_id), 'game_id': str(game_id),
+            'start_time': str(start_time or ''),
+        }).encode()
+        request = urllib.request.Request(MLOL_DETAIL_URL, data=data)
+        request.add_header('Content-Type', 'application/x-www-form-urlencoded')
+        request.add_header('Cookie', cookie)
+        request.add_header('Referer', 'https://lol.qq.com/cp/gamedetail/index.html')
+        request.add_header('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                                         'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36')
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode('utf-8'))
+        info = (payload.get('data') or {}).get('info') if isinstance(payload, dict) else None
+        result = payload.get('result') if isinstance(payload, dict) else None
+        return result, (info if isinstance(info, dict) else None)
+    except (ValueError, OSError, KeyError) as e:
+        return f'网络错误: {e}', None
+
+def mlol_parse_players(info):
+    """从掌盟详情 info 提取每名玩家的官方评分/MVP/SVP，返回 (by_puuid, by_name) 两个映射。
+
+    值为 (score, badge)；掌盟 game_score 与显示分同样相差 10000 倍。"""
+    match = info.get('match') if isinstance(info, dict) else None
+    players = []
+    if isinstance(match, dict):
+        players = [p for p in (match.get('my_team') or []) + (match.get('opponent_team') or [])
+                   if isinstance(p, dict)]
+    by_puuid, by_name = {}, {}
+    for p in players:
+        raw = p.get('game_score')
+        score = None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            score = round(raw / 10000.0, 1)
+        elif raw:
+            try:
+                score = round(float(raw) / 10000.0, 1)
+            except (TypeError, ValueError):
+                score = None
+        if p.get('is_mvp'):
+            badge = 'MVP'
+        elif p.get('is_svp'):
+            badge = 'SVP'
+        else:
+            badge = ''
+        entry = (score, badge)
+        puuid = p.get('puuid') or p.get('uuid')
+        if puuid:
+            by_puuid[str(puuid)] = entry
+        name = p.get('name')
+        if name:
+            by_name[str(name)] = entry
+    return by_puuid, by_name
+
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
     # Nuitka onefile 模式：资源解压在临时目录，通过 sys._MEIPASS 或 sys.argv[0] 所在目录获取
@@ -360,6 +528,7 @@ class LolAutoAcceptGUI:
         self.ready_check_state = None  # 最近一次收到的准备确认状态
         self.accept_scheduled = False  # 是否已调度本次匹配的延迟接受
         self.match_history_window = None  # 对局记录查重窗口
+        self._qq_login_thread = None  # QQ 扫码登录子进程等待线程
         self._log_times = {}  # 各消息上次输出的时间，用于相同消息节流防刷屏
 
         # 状态映射
@@ -476,6 +645,8 @@ class LolAutoAcceptGUI:
         tool_frame.pack(fill=tk.X, pady=(0, 12))
 
         ttk.Button(tool_frame, text="对局记录查重", command=self.open_match_history_window).pack(fill=tk.X)
+        ttk.Button(tool_frame, text="QQ 扫码获取真分 Cookie",
+                   command=self.start_qq_cookie_login).pack(fill=tk.X, pady=(6, 0))
 
         # ===== 右侧：运行日志（占满剩余宽度与高度）=====
         log_frame = ttk.LabelFrame(content_frame, text="运行日志", padding="10", style='Section.TLabelframe')
@@ -783,6 +954,42 @@ class LolAutoAcceptGUI:
         except tk.TclError:
             pass
 
+    def start_qq_cookie_login(self):
+        """拉起子进程弹出嵌入浏览器，手机 QQ 扫码登录 lol.qq.com 后捕获真分 Cookie"""
+        if webview is None:
+            messagebox.showwarning("提示", "缺少 pywebview 库，无法打开登录窗口!\n"
+                                           "请执行: uv sync 或 pip install pywebview",
+                                   parent=self.root)
+            return
+        if self._qq_login_thread and self._qq_login_thread.is_alive():
+            messagebox.showinfo("提示", "登录窗口已在运行，请先完成扫码或等待其关闭", parent=self.root)
+            return
+        cookie_path = get_cookie_path()
+        before = os.path.getmtime(cookie_path) if os.path.exists(cookie_path) else None
+
+        def worker():
+            # 冻结模式下子进程为 exe 自身加 --qq-login；开发模式为解释器再跑本文件
+            if getattr(sys, 'frozen', False):
+                cmd = [sys.executable, '--qq-login']
+            else:
+                cmd = [sys.executable, os.path.abspath(__file__), '--qq-login']
+            try:
+                subprocess.run(cmd, cwd=get_app_dir(),
+                               timeout=QQ_LOGIN_TIMEOUT_SECONDS + 120)
+            except Exception as e:
+                self.log_message(f"QQ 登录窗口异常退出: {e}")
+                return
+            after = os.path.getmtime(cookie_path) if os.path.exists(cookie_path) else None
+            if after is not None and after != before:
+                self.log_message("真分 Cookie 已获取（等同登录凭据，请勿外传），"
+                                 "重新点击“对局记录查重”即可显示掌盟官方评分")
+            else:
+                self.log_message("未获取到 Cookie（窗口被关闭或扫码超时），评分列继续使用自算口径")
+
+        self._qq_login_thread = threading.Thread(target=worker, daemon=True)
+        self._qq_login_thread.start()
+        self.log_message("已打开 QQ 扫码登录窗口，请在浏览器中完成登录（5 分钟内有效）")
+
 
 class MatchHistoryWindow:
     """对局记录查重窗口：分析近期对局中玩家重复出现的情况"""
@@ -890,8 +1097,9 @@ class MatchHistoryWindow:
         ttk.Label(main_frame,
                   text="说明: 数据来自官方战绩服务（League Edge），每行为一局（绿色=胜利，红色=失败，灰色=重开），"
                        "双击展开双方玩家；子行统计该玩家在分析范围内的出现次数（黄色行即重复出现的玩家）；"
-                       "评分为本工具按该局全量数据（KDA/参团/输出/承伤/视野/补刀/经济等）自算，"
-                       "MVP/SVP 即胜败双方各自最高分，非客户端弹窗的官方评分。",
+                       "评分默认为本工具按该局全量数据（KDA/参团/输出/承伤/视野/补刀/经济等）自算，"
+                       "MVP/SVP 即胜败双方各自最高分；若已通过主窗口“QQ 扫码获取真分 Cookie”登录掌盟，"
+                       "则自动改用掌盟官方评分与 MVP/SVP 标注（汇总行注明来源）。",
                   foreground='#888888', wraplength=860).pack(anchor=tk.W, pady=(6, 0))
 
     def start_analysis(self):
@@ -980,8 +1188,15 @@ class MatchHistoryWindow:
                 # 窗口提前关闭时取消尚未开始的请求，不等待在途请求
                 executor.shutdown(wait=False, cancel_futures=True)
 
+            # 4.5 真分（可选）：本机存有 QQ Cookie 时调掌盟接口获取官方评分与 MVP/SVP
+            qq_cookie = load_qq_cookie()
+            real_scores = None
+            real_note = None
+            if qq_cookie and not self.closed:
+                real_scores, real_note = self._fetch_real_scores(qq_cookie, match_ids, details)
+
             # 按列表顺序解析，保证"出现的局"时间顺序稳定
-            for result in details:
+            for match_idx, result in enumerate(details):
                 status, detail = result if result else (None, None)
                 if status != 200 or not isinstance(detail, dict):
                     continue  # 单局失败不影响整体分析
@@ -1034,13 +1249,22 @@ class MatchHistoryWindow:
                     is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
 
                     entry = match_scores[index] if index < len(match_scores) else None
+                    score_val = entry['score'] if entry else None
+                    badge_val = entry['badge'] if entry else ''
+                    # 掌盟真分覆盖自算分（重开局不评分，与客户端一致）
+                    if not is_remake and real_scores:
+                        per_match = real_scores.get(match_idx)
+                        if per_match:
+                            hit = per_match['by_puuid'].get(puuid) or per_match['by_name'].get(name)
+                            if hit and hit[0] is not None:
+                                score_val, badge_val = hit
                     game_players.append({
                         'key': key, 'name': name, 'team_id': team_id, 'is_me': is_me,
                         'is_ally': is_ally, 'is_enemy': is_enemy,
                         'win': extract_win(participant, match),
                         'kda': extract_kda(participant),
-                        'score': entry['score'] if entry else None,
-                        'badge': entry['badge'] if entry else '',
+                        'score': score_val,
+                        'badge': badge_val,
                     })
 
                     # 自己不计入查重聚合；key 缺失的异常记录也无法跨局聚合
@@ -1060,11 +1284,95 @@ class MatchHistoryWindow:
                     'mode': mode, 'when': when, 'label': game_label,
                     'result': game_result, 'my_win': my_win, 'my_team': my_team,
                     'is_remake': is_remake, 'players': game_players,
+                    'score_source': 'real' if (real_scores and match_idx in real_scores) else 'approx',
                 })
 
-            self.event_queue.put(('render', (players, parsed, games)))
+            self.event_queue.put(('render', (players, parsed, games, real_note)))
         finally:
             self.event_queue.put(('finished', None))
+
+    def _fetch_real_scores(self, qq_cookie, match_ids, details):
+        """通过掌盟接口获取每局官方评分（game_score / is_mvp / is_svp）。
+
+        返回 (real_scores, note)：real_scores 为 {对局索引: {'by_puuid':…, 'by_name':…}}，
+        玩家映射值为 (score, badge)；note 为给汇总行的提示（Cookie 失效等）。
+        失败的对局不出现在结果里，对应局自动回退自算分。"""
+        areas = {}        # 平台前缀(如 HN1) -> 掌盟 area_id
+        failed_platforms = set()
+        real_scores = {}
+        expired = False
+        for idx, match_id in enumerate(match_ids):
+            if self.closed or expired:
+                break
+            status, detail = details[idx] if idx < len(details) and details[idx] else (None, None)
+            if status != 200 or not isinstance(detail, dict):
+                continue  # SUMMARY 都没拿到的局无 gameCreation，无法查真分
+            match = detail.get('json')
+            if not isinstance(match, dict):
+                continue
+            created = match.get('gameCreation')
+            if isinstance(created, bool) or not isinstance(created, (int, float)) or created <= 0:
+                continue
+            if created > 10 ** 12:  # 毫秒时间戳转秒
+                created = int(created / 1000.0)
+            else:
+                created = int(created)
+            if not isinstance(match_id, str) or '_' not in match_id:
+                continue
+            platform, game_id = match_id.split('_', 1)
+            # 每个平台只需解析一次 area_id（用首局做探测样本）
+            if platform not in areas:
+                if platform in failed_platforms:
+                    continue  # 该平台此前探测失败，跳过
+                area = self._resolve_area_id(qq_cookie, platform, game_id, created)
+                if area is None:
+                    failed_platforms.add(platform)
+                    continue
+                areas[platform] = area
+            result, info = mlol_fetch_detail(qq_cookie, areas[platform], game_id, created)
+            if result == 1001:
+                expired = True  # Cookie 失效：中止真分获取，全部回退自算
+                break
+            if result != 0 or not info:
+                continue  # 单局失败不影响其它局
+            by_puuid, by_name = mlol_parse_players(info)
+            real_scores[idx] = {'by_puuid': by_puuid, 'by_name': by_name}
+        note = None
+        if expired:
+            note = "掌盟 Cookie 已失效，请点击主窗口“QQ 扫码获取真分 Cookie”重新登录"
+        return (real_scores or None), note
+
+    def _resolve_area_id(self, qq_cookie, platform, game_id, start_time):
+        """解析掌盟 area_id 与超级服平台前缀（如 HN1）的映射。
+
+        掌盟接口用数字 area_id 标识大区且无公开映射表：先读缓存文件 mlol_area.json，
+        未命中则用一局已知对局扫描 1..MLOL_AREA_MAX 实测（业务码 0 即正确），命中后写缓存。
+        返回 None 表示扫描失败（含 Cookie 失效）。"""
+        cache_path = os.path.join(get_app_dir(), 'mlol_area.json')
+        cache = {}
+        try:
+            with open(cache_path, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, ValueError):
+            pass
+        if platform in cache:
+            return cache[platform]
+        for area in range(1, MLOL_AREA_MAX + 1):
+            result, _ = mlol_fetch_detail(qq_cookie, area, game_id, start_time)
+            if result == 1001:
+                return None  # Cookie 失效，扫描中止
+            if result == 0:
+                cache[platform] = area
+                try:
+                    with open(cache_path, 'w', encoding='utf-8') as f:
+                        json.dump(cache, f, ensure_ascii=False, indent=2)
+                except OSError:
+                    pass
+                return area
+            time.sleep(0.1)  # 扫描请求礼貌间隔
+        return None
 
     def _poll_queue(self):
         """主线程轮询事件队列，保证所有 Tk 操作都在主线程执行"""
@@ -1086,7 +1394,7 @@ class MatchHistoryWindow:
         if not self.closed:
             self.window.after(100, self._poll_queue)
 
-    def render_result(self, players, parsed, games):
+    def render_result(self, players, parsed, games, note=None):
         """渲染逐局列表（主线程）：顶层每行一局，双击展开双方玩家子行"""
         win_count = sum(1 for g in games if g['my_win'] is True)
         lose_count = sum(1 for g in games if g['my_win'] is False)
@@ -1096,6 +1404,15 @@ class MatchHistoryWindow:
         if remake_count:
             summary += f"（重开 {remake_count} 场不计）"
         summary += f" | 遇到 {len(players)} 位玩家 | {dup_count} 位重复出现"
+        real_count = sum(1 for g in games if g.get('score_source') == 'real')
+        if real_count:
+            summary += f" | 评分：掌盟真分 {real_count} 局"
+            if parsed > real_count:
+                summary += f" / 自算 {parsed - real_count} 局"
+        else:
+            summary += " | 评分：自算"
+        if note:
+            summary += f"（{note}）"
         self.summary_var.set(summary)
 
         self.tree.delete(*self.tree.get_children())
@@ -1181,6 +1498,10 @@ class MatchHistoryWindow:
 
 
 def main():
+    if '--qq-login' in sys.argv:
+        # 独立子进程模式：QQ 扫码登录捕获真分 Cookie（由主窗口按钮拉起）
+        run_qq_cookie_login()
+        return
     root = tk.Tk()
     app = LolAutoAcceptGUI(root)
     root.mainloop()
