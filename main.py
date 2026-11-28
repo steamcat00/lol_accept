@@ -237,6 +237,90 @@ def detect_remake(match):
             return True
     return False
 
+def _score_num(value):
+    """防御式取数值：非数字（含 bool/None/NaN/负数按 0 处理的需求方）一律记 0"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value < 0:
+        return 0
+    return value
+
+def _score_norm(value, cap):
+    """把指标归一化到 0~1（软上限封顶），异常值记 0"""
+    return min(_score_num(value) / cap, 1.0)
+
+def compute_match_scores(match, participants):
+    """按 SUMMARY 全量统计近似计算每名玩家评分，并评定 MVP/SVP（胜败双方各自最高分）。
+
+    WeGame 原始评分（game_score/is_mvp/is_svp）只随 WeGame/掌盟登录态下发，独立工具
+    拿不到（掌盟公开接口实测返回 1001），故按社区共识口径本地近似：KDA/参团率/输出
+    占比/承伤占比/视野/补刀/经济占比加权，叠加胜负、一血与多杀加成。数值为工具自算，
+    仅供快速判断“谁是这局的关键玩家”，与客户端弹窗评分可能不一致。
+    返回与 participants 等长的列表，元素为 {'score': float, 'badge': 'MVP'|'SVP'|''}；
+    重开局不评分（与客户端一致），元素为 None。
+    """
+    n = len(participants)
+    if n == 0 or detect_remake(match):
+        return [None] * n
+
+    # 时长（秒）：match.gameDuration → 参与者 timePlayed 最大值；毫秒归一化
+    duration = match.get('gameDuration')
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
+        times = [_score_num(p.get('timePlayed')) for p in participants]
+        duration = max(times) if times else 0
+    if duration > 10 ** 5:  # 毫秒归一化为秒
+        duration /= 1000.0
+    minutes = max(duration / 60.0, 1.0)
+
+    # 各队聚合：总击杀（参团率分母）与输出/承伤/经济总量（占比分母）
+    teams = {}
+    for p in participants:
+        agg = teams.setdefault(p.get('teamId'), {'kills': 0, 'dmg': 0, 'taken': 0, 'gold': 0})
+        agg['kills'] += _score_num(p.get('kills'))
+        agg['dmg'] += _score_num(p.get('totalDamageDealtToChampions'))
+        agg['taken'] += _score_num(p.get('totalDamageTaken'))
+        agg['gold'] += _score_num(p.get('goldEarned'))
+
+    raw = []
+    for p in participants:
+        kills = _score_num(p.get('kills'))
+        deaths = _score_num(p.get('deaths'))
+        assists = _score_num(p.get('assists'))
+        agg = teams.get(p.get('teamId'), {'kills': 0, 'dmg': 0, 'taken': 0, 'gold': 0})
+        cs = _score_num(p.get('totalMinionsKilled')) + _score_num(p.get('neutralMinionsKilled'))
+        base = (0.25 * _score_norm((kills + assists) / max(deaths, 1), 6.0)          # KDA
+                + 0.16 * _score_norm((kills + assists) / max(agg['kills'], 1), 0.80)  # 参团率
+                + 0.21 * _score_norm(_score_num(p.get('totalDamageDealtToChampions')),
+                                     max(agg['dmg'], 1) * 0.33)                      # 输出占比
+                + 0.08 * _score_norm(_score_num(p.get('totalDamageTaken')),
+                                     max(agg['taken'], 1) * 0.36)                    # 承伤占比
+                + 0.10 * _score_norm(_score_num(p.get('visionScore')) / minutes, 1.6)  # 视野/分
+                + 0.12 * _score_norm(cs / minutes, 9.5)                             # 补刀/分
+                + 0.08 * _score_norm(_score_num(p.get('goldEarned')),
+                                     max(agg['gold'], 1) * 0.30))                   # 经济占比
+        bonus = 0.3 if extract_win(p, match) else 0.0                               # 胜负加成
+        if p.get('firstBloodKill'):
+            bonus += 0.2                                                            # 一血
+        bonus += (0.15 * _score_num(p.get('doubleKills')) + 0.4 * _score_num(p.get('tripleKills'))
+                  + 0.7 * _score_num(p.get('quadraKills')) + 1.0 * _score_num(p.get('pentaKills')))
+        raw.append(round(5.6 + (base * 10 - 5.6) * 1.35 + bonus, 1))
+
+    win_flags = [extract_win(p, match) for p in participants]
+    result = []
+    for i, p in enumerate(participants):
+        badge = ''
+        win = win_flags[i]
+        if win is not None:
+            side = [j for j, w in enumerate(win_flags) if w == win]
+            if i == max(side, key=lambda j: raw[j]):
+                badge = 'MVP' if win else 'SVP'
+        result.append({'score': raw[i], 'badge': badge})
+    return result
+
+def format_score_text(score, badge):
+    """评分列显示文本：分数 + MVP/SVP 徽章；无评分（重开局）返回空"""
+    if score is None:
+        return ''
+    return f"{score:.1f}" + (f" {badge}" if badge else '')
+
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
     # Nuitka onefile 模式：资源解压在临时目录，通过 sys._MEIPASS 或 sys.argv[0] 所在目录获取
@@ -765,7 +849,7 @@ class MatchHistoryWindow:
         tree_frame.pack(fill=tk.BOTH, expand=True)
 
         # 树形表格：顶层每行一局（双击展开双方玩家子行），#0 为层级列（自动缩进）
-        columns = ('result', 'count', 'ally', 'enemy', 'kda')
+        columns = ('result', 'count', 'ally', 'enemy', 'kda', 'score')
         self.tree = ttk.Treeview(tree_frame, columns=columns, show='tree headings')
         self.tree.heading('#0', text='对局 / 玩家', anchor=tk.W)
         self.tree.heading('result', text='胜负')
@@ -773,12 +857,14 @@ class MatchHistoryWindow:
         self.tree.heading('ally', text='同队')
         self.tree.heading('enemy', text='对面')
         self.tree.heading('kda', text='KDA')
+        self.tree.heading('score', text='评分')
         self.tree.column('#0', width=220, anchor=tk.W)
         self.tree.column('result', width=70, anchor=tk.CENTER)
         self.tree.column('count', width=70, anchor=tk.CENTER)
         self.tree.column('ally', width=55, anchor=tk.CENTER)
         self.tree.column('enemy', width=55, anchor=tk.CENTER)
         self.tree.column('kda', width=90, anchor=tk.CENTER)
+        self.tree.column('score', width=95, anchor=tk.CENTER)
 
         ysb = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -794,6 +880,7 @@ class MatchHistoryWindow:
         self.tree.tag_configure('lose', background='#f8d7da')
         self.tree.tag_configure('remake', background='#e2e3e5')
         self.tree.tag_configure('dup', background='#fff3cd')
+        self.tree.tag_configure('mvp', foreground='#b8860b')
         self.tree.tag_configure('team', background='#e9ecef', foreground='#666666')
 
         # 双击展开/收起对局行（显示双方玩家子行）
@@ -802,7 +889,9 @@ class MatchHistoryWindow:
         # 说明
         ttk.Label(main_frame,
                   text="说明: 数据来自官方战绩服务（League Edge），每行为一局（绿色=胜利，红色=失败，灰色=重开），"
-                       "双击展开双方玩家；子行统计该玩家在分析范围内的出现次数（黄色行即重复出现的玩家）。",
+                       "双击展开双方玩家；子行统计该玩家在分析范围内的出现次数（黄色行即重复出现的玩家）；"
+                       "评分为本工具按该局全量数据（KDA/参团/输出/承伤/视野/补刀/经济等）自算，"
+                       "MVP/SVP 即胜败双方各自最高分，非客户端弹窗的官方评分。",
                   foreground='#888888', wraplength=860).pack(anchor=tk.W, pady=(6, 0))
 
     def start_analysis(self):
@@ -928,8 +1017,9 @@ class MatchHistoryWindow:
                     game_result = '胜利' if my_win else ('失败' if my_win is False else '未知')
 
                 # 第二遍：构建逐局名单（含自己）并统计其他玩家（含队友与对手）
+                match_scores = compute_match_scores(match, participants)  # 与 participants 等长，重开局为 None
                 game_players = []
-                for participant in participants:
+                for index, participant in enumerate(participants):
                     puuid = participant.get('puuid')
                     team_id = participant.get('teamId')
                     is_me = bool(my_puuid and puuid == my_puuid)
@@ -943,11 +1033,14 @@ class MatchHistoryWindow:
                     is_ally = (my_team is not None and team_id is not None and team_id == my_team)
                     is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
 
+                    entry = match_scores[index] if index < len(match_scores) else None
                     game_players.append({
                         'key': key, 'name': name, 'team_id': team_id, 'is_me': is_me,
                         'is_ally': is_ally, 'is_enemy': is_enemy,
                         'win': extract_win(participant, match),
                         'kda': extract_kda(participant),
+                        'score': entry['score'] if entry else None,
+                        'badge': entry['badge'] if entry else '',
                     })
 
                     # 自己不计入查重聚合；key 缺失的异常记录也无法跨局聚合
@@ -1019,10 +1112,12 @@ class MatchHistoryWindow:
                 game_tags = ('lose',)
             else:
                 game_tags = ()
+            own = next((p for p in game['players'] if p['is_me']), None)
             game_item = self.tree.insert('', tk.END, text=game['label'], open=False,
                                          values=(game['result'],
                                                  f"重复 {dup_in_game}" if dup_in_game else '',
-                                                 '', '', ''),
+                                                 '', '', '',
+                                                 format_score_text(own['score'], own['badge']) if own else ''),
                                          tags=game_tags)
             self._insert_game_players(game_item, game, players)
 
@@ -1051,9 +1146,14 @@ class MatchHistoryWindow:
                 # 重开局全员显示"重开"；否则按该玩家本局胜负着色
                 result = '重开' if game.get('is_remake') else \
                     ('胜利' if p['win'] else ('失败' if p['win'] is False else ''))
-                tags = ('dup',) if stat and stat['count'] > 1 else ()
+                tags = ()
+                if stat and stat['count'] > 1:
+                    tags += ('dup',)
+                if p['badge']:
+                    tags += ('mvp',)  # MVP/SVP 行金色标注（列内也带文字）
                 self.tree.insert(game_item, tk.END, text=display_name, open=False,
-                                 values=(result, count, ally, enemy, p['kda'] or ''),
+                                 values=(result, count, ally, enemy, p['kda'] or '',
+                                         format_score_text(p['score'], p['badge'])),
                                  tags=tags)
 
     def _on_double_click(self, event):
