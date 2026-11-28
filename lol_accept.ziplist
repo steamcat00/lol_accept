@@ -1,0 +1,8 @@
+*.md
+*.py
+*.toml
+uv.lock
+.gitignore
+*.cmd
+
+dist/lol_accept.exe
