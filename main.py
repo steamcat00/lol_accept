@@ -221,7 +221,7 @@ class LolAutoAcceptGUI:
 
         # 状态映射
         self.status_mapping = {
-            'None': '空闲',
+            'None': '未进行',
             'Lobby': '大厅中',
             'Matchmaking': '正在匹配',
             'ReadyCheck': '等待接受',
@@ -278,10 +278,10 @@ class LolAutoAcceptGUI:
         left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 12))
 
         # 状态显示框架
-        status_frame = ttk.LabelFrame(left_frame, text="对局状态", padding="15", style='Section.TLabelframe')
+        status_frame = ttk.LabelFrame(left_frame, text="游戏状态", padding="15", style='Section.TLabelframe')
         status_frame.pack(fill=tk.X, pady=(0, 12))
 
-        self.status_label = ttk.Label(status_frame, text="空闲", style='Status.TLabel')
+        self.status_label = ttk.Label(status_frame, text="未进行", style='Status.TLabel')
         self.status_label.pack()
 
         # 延迟设置框架
