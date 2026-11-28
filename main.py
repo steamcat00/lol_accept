@@ -220,7 +220,7 @@ class LolAutoAcceptGUI:
 
         # 状态映射
         self.status_mapping = {
-            'None': '未运行',
+            'None': '空闲',
             'Lobby': '大厅中',
             'Matchmaking': '正在匹配',
             'ReadyCheck': '等待接受',
@@ -277,10 +277,10 @@ class LolAutoAcceptGUI:
         left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 12))
 
         # 状态显示框架
-        status_frame = ttk.LabelFrame(left_frame, text="当前状态", padding="15", style='Section.TLabelframe')
+        status_frame = ttk.LabelFrame(left_frame, text="对局状态", padding="15", style='Section.TLabelframe')
         status_frame.pack(fill=tk.X, pady=(0, 12))
 
-        self.status_label = ttk.Label(status_frame, text="未运行", style='Status.TLabel')
+        self.status_label = ttk.Label(status_frame, text="空闲", style='Status.TLabel')
         self.status_label.pack()
 
         # 延迟设置框架
@@ -301,7 +301,7 @@ class LolAutoAcceptGUI:
                   font=('Arial', 9), foreground='#888888').pack(anchor=tk.W, pady=(4, 0))
 
         # 开关控制框架
-        switch_frame = ttk.LabelFrame(left_frame, text="自动接受控制", padding="15", style='Section.TLabelframe')
+        switch_frame = ttk.LabelFrame(left_frame, text="自动接受匹配", padding="15", style='Section.TLabelframe')
         switch_frame.pack(fill=tk.X, pady=(0, 12))
 
         switch_inner_frame = ttk.Frame(switch_frame)
