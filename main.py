@@ -378,18 +378,72 @@ def run_qq_cookie_login():
     if webview is None:
         print("缺少 pywebview 库，无法打开登录窗口! 请执行: uv sync 或 pip install pywebview")
         return
-    window = webview.create_window('QQ 扫码登录 - 英雄联盟官网', 'https://lol.qq.com/',
-                                   width=1000, height=720)
+    try:
+        sys.stdout.reconfigure(line_buffering=True)  # stdout 指向主程序日志文件时是块缓冲，改行缓冲保证实时可见
+    except Exception:
+        pass
+    # 说明：lol.qq.com 官网登录已改版为 QQ 互联 openid/access_token 流程，不再下发经典
+    # skey/p_skey（2026-11 实测，掌盟接口不认 token 型 Cookie，返回 1001）。改走 ptlogin
+    # 经典扫码页（QZone appid），手机 QQ 扫码后由 ssl.ptlogin2.qq.com 下发 .qq.com 域的
+    # skey/uin 通用票据——QT 系接口（mlol.qt.qq.com）的传统验证凭据。
+    window = webview.create_window(
+        'QQ 扫码登录（获取掌盟真分凭据）',
+        'https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=549000912'
+        '&daid=5&style=11&low_style=2&s_url=https%3A%2F%2Fqzone.qq.com%2F',
+        width=1000, height=720)
+
+    def capture_merged():
+        """合并抓取：pywebview 的 get_cookies 按“当前页面 URL”向 WebView2 查询，
+        QQ 登录 Cookie 可能落在任一 qq.com 子域视角，故依次导航到三个域各抓一次。
+        Cookie 值后续由本程序拼进请求头，服务端不关心其原始归属域。"""
+        merged = {}
+        for label, url in (('ptlogin2', None),
+                           ('qt.qq.com', 'https://qt.qq.com/'),
+                           ('qzone.qq.com', 'https://qzone.qq.com/'),
+                           ('lol.qq.com', 'https://lol.qq.com/')):
+            try:
+                if url is not None:
+                    window.load_url(url)
+                    time.sleep(3)  # 等跳转与 set-cookie 完成
+                names = _cookies_to_dict(window.get_cookies())
+                merged.update(names)
+                print(f"{label} 视角捕获 {len(names)} 项")
+            except Exception as e:
+                print(f"{label} 视角 Cookie 读取失败: {e!r}")
+        return merged
 
     def poll():
         deadline = time.time() + QQ_LOGIN_TIMEOUT_SECONDS
         logged_in = False
+        closed = {'flag': False}
+        window.events.closed += lambda *a: closed.update(flag=True)
+        last_err = last_count = None
+        print("开始监控登录 Cookie（每 2 秒轮询，5 分钟超时）...")
         while time.time() < deadline:
+            if closed['flag']:
+                return  # 用户已关窗，主程序会提示未获取
             try:
                 names = _cookies_to_dict(window.get_cookies())
-            except Exception:
-                return  # 窗口已被用户关闭
+            except Exception as e:
+                if closed['flag']:
+                    return
+                err = repr(e)
+                if err != last_err:  # 同一错误只打印一次，避免刷屏
+                    print(f"读取 Cookie 出错（将继续重试）: {err}")
+                    last_err = err
+                time.sleep(QQ_LOGIN_POLL_SECONDS)
+                continue
+            prev = last_count
+            if len(names) != prev:
+                print(f"当前可见 Cookie {len(names)} 项: {', '.join(sorted(names))}")
+                last_count = len(names)
             if any(name in names for name in LOGIN_COOKIE_MARKERS):
+                logged_in = True
+                break
+            if prev is not None and len(names) - prev >= 5:
+                # 兜底：登录标记可能因 WebView2 按 URL 过滤而不可见，登录瞬间 Cookie 数量会骤增；
+                # 误触发无害——最多存一份缺 skey 的 Cookie，后续调掌盟接口会以 1001 明确反馈。
+                print(f"未见到登录标记，但 Cookie 数量骤增（{prev}→{len(names)}），按已登录处理")
                 logged_in = True
                 break
             time.sleep(QQ_LOGIN_POLL_SECONDS)
@@ -400,19 +454,10 @@ def run_qq_cookie_login():
                 pass
             print("等待扫码超时（5 分钟），未保存 Cookie")
             return
-        # 登录态出现：先抓 lol.qq.com 域（登录 cookie 落在这里），再切 qt.qq.com
-        # 抓掌盟目标域适用的 cookie，合并去重（后者优先）
-        merged = {}
-        try:
-            merged.update(_cookies_to_dict(window.get_cookies()))
-        except Exception:
-            pass
-        try:
-            window.load_url('https://qt.qq.com/')
-            time.sleep(3)  # 等跳转与 set-cookie 完成
-            merged.update(_cookies_to_dict(window.get_cookies()))
-        except Exception:
-            pass
+        merged = capture_merged()
+        missing = [m for m in LOGIN_COOKIE_MARKERS if m not in merged]
+        if missing:
+            print(f"警告：未捕获到 {'/'.join(missing)}，掌盟接口可能返回 1001（登录态失效）")
         if not merged:
             print("登录成功但未能捕获任何 Cookie，请改用手动粘贴方式")
             try:
@@ -428,7 +473,7 @@ def run_qq_cookie_login():
             pass
         print(f"Cookie 已保存（{len(merged)} 项），对局记录分析将使用掌盟真分")
 
-    webview.start(poll, window)
+    webview.start(poll)  # poll 为闭包，window 无需传参；pywebview 会把 start 的额外实参转发给目标函数
 
 def mlol_fetch_detail(cookie, area_id, game_id, start_time):
     """调用掌盟对局详情接口，返回 (result_code, info)。
@@ -920,9 +965,15 @@ class LolAutoAcceptGUI:
 
     def open_match_history_window(self):
         """打开对局记录查重窗口"""
-        if self.match_history_window is not None and self.match_history_window.winfo_exists():
-            self._bring_to_front(self.match_history_window.window)
-            return
+        win = self.match_history_window
+        if win is not None:
+            try:
+                alive = win.window.winfo_exists()  # 存在性判断必须落在内部 Tk 控件上，包装类本身没有该方法
+            except tk.TclError:
+                alive = False  # 窗口已关闭销毁
+            if alive:
+                self._bring_to_front(win.window)
+                return
         if not self.port or not self.token:
             self.log_message("对局记录查重：尚未获取到客户端信息，请确保客户端正在运行")
             messagebox.showwarning("提示", "尚未连接到客户端，请确保英雄联盟客户端正在运行后再试!")
@@ -1324,7 +1375,10 @@ class MatchHistoryWindow:
             if platform not in areas:
                 if platform in failed_platforms:
                     continue  # 该平台此前探测失败，跳过
-                area = self._resolve_area_id(qq_cookie, platform, game_id, created)
+                area, cookie_expired = self._resolve_area_id(qq_cookie, platform, game_id, created)
+                if cookie_expired:
+                    expired = True  # Cookie 失效：中止真分获取，全部回退自算
+                    break
                 if area is None:
                     failed_platforms.add(platform)
                     continue
@@ -1347,7 +1401,8 @@ class MatchHistoryWindow:
 
         掌盟接口用数字 area_id 标识大区且无公开映射表：先读缓存文件 mlol_area.json，
         未命中则用一局已知对局扫描 1..MLOL_AREA_MAX 实测（业务码 0 即正确），命中后写缓存。
-        返回 None 表示扫描失败（含 Cookie 失效）。"""
+        返回 (area_id, False) 表示解析成功；(None, expired) 表示失败，expired 标记扫描是否
+        因 Cookie 失效（1001）中止——调用方据此给出重登提示，而不是静默回退自算。"""
         cache_path = os.path.join(get_app_dir(), 'mlol_area.json')
         cache = {}
         try:
@@ -1358,11 +1413,11 @@ class MatchHistoryWindow:
         except (OSError, ValueError):
             pass
         if platform in cache:
-            return cache[platform]
+            return cache[platform], False
         for area in range(1, MLOL_AREA_MAX + 1):
             result, _ = mlol_fetch_detail(qq_cookie, area, game_id, start_time)
             if result == 1001:
-                return None  # Cookie 失效，扫描中止
+                return None, True  # Cookie 失效，扫描中止
             if result == 0:
                 cache[platform] = area
                 try:
@@ -1370,9 +1425,9 @@ class MatchHistoryWindow:
                         json.dump(cache, f, ensure_ascii=False, indent=2)
                 except OSError:
                     pass
-                return area
+                return area, False
             time.sleep(0.1)  # 扫描请求礼貌间隔
-        return None
+        return None, False
 
     def _poll_queue(self):
         """主线程轮询事件队列，保证所有 Tk 操作都在主线程执行"""
