@@ -10,6 +10,7 @@ import ssl
 import sys
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -605,6 +606,9 @@ class LolAutoAcceptGUI:
 class MatchHistoryWindow:
     """对局记录查重窗口：分析近期对局中玩家重复出现的情况"""
 
+    # 获取单局 SUMMARY 的并发请求数
+    FETCH_CONCURRENCY = 8
+
     # 常见队列模式名称映射（queueId -> 显示名），未覆盖的显示"模式{ID}"
     QUEUE_NAMES = {
         400: '匹配', 410: '匹配', 420: '单双排', 430: '匹配', 440: '灵活排',
@@ -756,17 +760,32 @@ class MatchHistoryWindow:
                 self.event_queue.put(('error', f"无法获取对局列表 (HTTP {status})"))
                 return
 
-            # 4. 逐局获取 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
+            # 4. 并发获取每局 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
             players = {}
             parsed = 0
             total = len(match_ids)
-            for idx, match_id in enumerate(match_ids):
-                if self.closed:
-                    return
-                self.event_queue.put(('progress', f"正在获取对局 {idx + 1}/{total} ..."))
-                status, detail = edge_request(
-                    edge_host, access_token, 'GET',
-                    f'/match-history-query/v1/products/lol/{match_id}/SUMMARY')
+            details = [None] * total
+            executor = ThreadPoolExecutor(max_workers=self.FETCH_CONCURRENCY)
+            try:
+                futures = {
+                    executor.submit(edge_request, edge_host, access_token, 'GET',
+                                    f'/match-history-query/v1/products/lol/{match_id}/SUMMARY'): idx
+                    for idx, match_id in enumerate(match_ids)
+                }
+                done = 0
+                for future in as_completed(futures):
+                    if self.closed:
+                        return
+                    done += 1
+                    self.event_queue.put(('progress', f"正在获取对局 {done}/{total} ..."))
+                    details[futures[future]] = future.result()
+            finally:
+                # 窗口提前关闭时取消尚未开始的请求，不等待在途请求
+                executor.shutdown(wait=False, cancel_futures=True)
+
+            # 按列表顺序解析，保证"出现的局"时间顺序稳定
+            for result in details:
+                status, detail = result if result else (None, None)
                 if status != 200 or not isinstance(detail, dict):
                     continue  # 单局失败不影响整体分析
                 match = detail.get('json')

@@ -128,7 +128,7 @@ graph TD
         -   认证：Bearer Token 使用 LCU `/entitlements/v1/token` 返回的 `accessToken`；
         -   服务地址：从 LCU `/lol-client-config/v3/client-config/lol` 配置的 `league_edge.url` 动态读取（随平台变化，如 `https://hn1-k8s-sgp.lol.qq.com:21019`）；
         -   对局列表：`/match-history-query/v1/products/lol/player/{puuid}?startIndex=0&count={N}&tagsQueryType=AND`，返回 `HN1_{gameId}` 格式的 matchId 数组（实时，含最新对局）；
-        -   单局详情：`/match-history-query/v1/products/lol/{matchId}/SUMMARY`，返回完整记分板（`json.participants` 含全部 10 名玩家的 puuid、Riot ID、summonerId、队伍、英雄、KDA 等）。
+        -   单局详情：`/match-history-query/v1/products/lol/{matchId}/SUMMARY`，返回完整记分板（`json.participants` 含全部 10 名玩家的 puuid、Riot ID、summonerId、队伍、英雄、KDA 等）。各局通过 8 路线程池并发获取（`FETCH_CONCURRENCY`），结果按列表顺序解析以保证"出现的局"顺序稳定；窗口提前关闭时取消未开始的请求。
     -   玩家以 puuid 为唯一标识（缺失时退回 summonerId / 名字），显示名使用与游戏内一致的 `riotIdGameName`（此版本 `summonerName` 为空）；先定位"自己"所在队伍再统计其余玩家，自己不计入结果。
     -   工作线程的进度与结果通过线程安全队列 (`queue.Queue`) 交给主线程的 100ms 轮询任务渲染，所有 Tk 操作均在主线程执行，避免跨线程操作 Tk 控件。
     -   出现次数大于 1 的玩家视为"重复出现"，在结果表格中以黄色高亮。
