@@ -131,4 +131,6 @@ graph TD
         -   单局详情：`/match-history-query/v1/products/lol/{matchId}/SUMMARY`，返回完整记分板（`json.participants` 含全部 10 名玩家的 puuid、Riot ID、summonerId、队伍、英雄、KDA 等）。各局通过 8 路线程池并发获取（`FETCH_CONCURRENCY`），结果按列表顺序解析以保证"出现的局"顺序稳定；窗口提前关闭时取消未开始的请求。
     -   玩家以 puuid 为唯一标识（缺失时退回 summonerId / 名字），显示名使用与游戏内一致的 `riotIdGameName`（此版本 `summonerName` 为空）；先定位"自己"所在队伍再统计其余玩家，自己不计入结果。
     -   工作线程的进度与结果通过线程安全队列 (`queue.Queue`) 交给主线程的 100ms 轮询任务渲染，所有 Tk 操作均在主线程执行，避免跨线程操作 Tk 控件。
-    -   出现次数大于 1 的玩家视为"重复出现"，在结果表格中以黄色高亮。
+    -   结果以逐局列表呈现（`ttk.Treeview` 树形模式）：顶层每行为一局（模式 + 时间 + 我的胜负，胜利绿底 / 失败红底，默认折叠；"出现次数"列显示本局遇到的重复玩家数），双击展开显示双方玩家子行（先"己方（蓝/红方）"后"对方（红/蓝方）"，含灰色队伍分隔行），玩家子行带缩进。
+    -   玩家子行显示：玩家名（自己带"（我）"后缀）、该局胜负、KDA、该玩家在分析范围内的出现次数/同队/对面次数；出现次数大于 1 的玩家视为"重复出现"，黄色高亮标注。汇总行含"我的战绩 W胜 L负"。
+    -   胜负与 KDA 为防御式解析（`extract_win` / `extract_kda`，含 `normalize_win` 值归一化）：依次尝试 `participant.win` → `participant.stats.win` → `match.teams` 按 `teamId` 匹配，值兼容布尔/数值/字符串（'Win'/'true'/'1' 等）；KDA 需 kills/deaths/assists 三者均为非负数，字段缺失时对应单元格留空（胜负显示"未知"）。逐局名单与查重统计共用同一次并发 SUMMARY 请求，无新增网络开销。

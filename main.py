@@ -179,6 +179,41 @@ def find_dict_key_values(obj, key):
             found.extend(find_dict_key_values(v, key))
     return found
 
+def normalize_win(value):
+    """将 SUMMARY 中各种风格的胜负值归一化为 True(胜)/False(负)，无法识别返回 None"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ('win', 'true', '1', 'victory', '胜', '胜利')
+    return None
+
+def extract_win(participant, match=None):
+    """防御式提取参与者胜负：participant.win → stats.win → match.teams 按 teamId 匹配，取不到返回 None"""
+    win = normalize_win(participant.get('win'))
+    if win is None and isinstance(participant.get('stats'), dict):
+        win = normalize_win(participant['stats'].get('win'))
+    if win is None and isinstance(match, dict) and participant.get('teamId') is not None:
+        for team in match.get('teams') or []:
+            if isinstance(team, dict) and team.get('teamId') == participant.get('teamId'):
+                win = normalize_win(team.get('win'))
+                break
+    return win
+
+def extract_kda(participant):
+    """防御式提取 KDA：kills/deaths/assists 优先取顶层，其次 stats 子对象，三者齐全且为非负数才返回"""
+    stats = participant.get('stats') if isinstance(participant.get('stats'), dict) else {}
+    values = []
+    for key in ('kills', 'deaths', 'assists'):
+        value = participant.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            value = stats.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            return None
+        values.append(int(value))
+    return "{}/{}/{}".format(*values)
+
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径（兼容开发环境和Nuitka onefile打包后环境）"""
     # Nuitka onefile 模式：资源解压在临时目录，通过 sys._MEIPASS 或 sys.argv[0] 所在目录获取
@@ -640,7 +675,7 @@ class MatchHistoryWindow:
 
         self.window = tk.Toplevel(master)
         self.window.title("对局记录查重")
-        self.window.geometry("780x520")
+        self.window.geometry("900x560")
         try:
             self.window.iconbitmap(get_resource_path("res/zilean_transparent.ico"))
         except Exception:
@@ -682,18 +717,21 @@ class MatchHistoryWindow:
         tree_frame = ttk.Frame(main_frame)
         tree_frame.pack(fill=tk.BOTH, expand=True)
 
-        columns = ('name', 'count', 'ally', 'enemy', 'games')
-        self.tree = ttk.Treeview(tree_frame, columns=columns, show='headings')
-        self.tree.heading('name', text='玩家')
+        # 树形表格：顶层每行一局（双击展开双方玩家子行），#0 为层级列（自动缩进）
+        columns = ('result', 'count', 'ally', 'enemy', 'kda')
+        self.tree = ttk.Treeview(tree_frame, columns=columns, show='tree headings')
+        self.tree.heading('#0', text='对局 / 玩家', anchor=tk.W)
+        self.tree.heading('result', text='胜负')
         self.tree.heading('count', text='出现次数')
         self.tree.heading('ally', text='同队')
         self.tree.heading('enemy', text='对面')
-        self.tree.heading('games', text='出现详情 (模式 时间)')
-        self.tree.column('name', width=140, anchor=tk.W)
-        self.tree.column('count', width=75, anchor=tk.CENTER)
+        self.tree.heading('kda', text='KDA')
+        self.tree.column('#0', width=220, anchor=tk.W)
+        self.tree.column('result', width=70, anchor=tk.CENTER)
+        self.tree.column('count', width=70, anchor=tk.CENTER)
         self.tree.column('ally', width=55, anchor=tk.CENTER)
         self.tree.column('enemy', width=55, anchor=tk.CENTER)
-        self.tree.column('games', width=400, anchor=tk.W)
+        self.tree.column('kda', width=90, anchor=tk.CENTER)
 
         ysb = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -704,14 +742,20 @@ class MatchHistoryWindow:
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
 
-        # 重复出现的玩家用黄色高亮
+        # 行配色：对局胜负绿/红，重复出现的玩家黄色高亮，队伍分隔行灰色
+        self.tree.tag_configure('win', background='#d4edda')
+        self.tree.tag_configure('lose', background='#f8d7da')
         self.tree.tag_configure('dup', background='#fff3cd')
+        self.tree.tag_configure('team', background='#e9ecef', foreground='#666666')
+
+        # 双击展开/收起对局行（显示双方玩家子行）
+        self.tree.bind('<Double-1>', self._on_double_click)
 
         # 说明
         ttk.Label(main_frame,
-                  text="说明: 数据来自官方战绩服务（League Edge），统计与你同场的玩家（含队友与对手），"
-                       "出现次数大于 1（黄色行）即重复出现的玩家。",
-                  foreground='#888888', wraplength=750).pack(anchor=tk.W, pady=(6, 0))
+                  text="说明: 数据来自官方战绩服务（League Edge），每行为一局（绿色=胜利，红色=失败），"
+                       "双击展开双方玩家；子行统计该玩家在分析范围内的出现次数（黄色行即重复出现的玩家）。",
+                  foreground='#888888', wraplength=860).pack(anchor=tk.W, pady=(6, 0))
 
     def start_analysis(self):
         if self.fetching or self.closed:
@@ -777,6 +821,7 @@ class MatchHistoryWindow:
 
             # 4. 并发获取每局 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
             players = {}
+            games = []  # 逐局信息（最新在前）：胜负 + 双方玩家，供对局列表渲染
             parsed = 0
             total = len(match_ids)
             details = [None] * total
@@ -816,36 +861,47 @@ class MatchHistoryWindow:
                 mode = self.QUEUE_NAMES.get(match.get('queueId'), f"模式{match.get('queueId')}")
                 game_label = f"{mode} {when}"
 
-                # 第一遍：先定位"自己"所在队伍（自己在列表中的位置不固定）
+                # 第一遍：先定位"自己"所在队伍与胜负（自己在列表中的位置不固定）
                 participants = [p for p in match.get('participants') or [] if isinstance(p, dict)]
                 my_team = None
+                my_win = None
                 for participant in participants:
                     if my_puuid and participant.get('puuid') == my_puuid:
                         my_team = participant.get('teamId')
+                        # 本局胜负取自己的结果（extract_win 防御式解析，失败/未知单独标注）
+                        my_win = extract_win(participant, match)
                         break
+                game_result = '胜利' if my_win else ('失败' if my_win is False else '未知')
 
-                # 第二遍：统计其他玩家（含队友与对手）
+                # 第二遍：构建逐局名单（含自己）并统计其他玩家（含队友与对手）
+                game_players = []
                 for participant in participants:
                     puuid = participant.get('puuid')
                     team_id = participant.get('teamId')
-
-                    # 识别并排除"自己"
-                    if my_puuid and puuid == my_puuid:
-                        continue
+                    is_me = bool(my_puuid and puuid == my_puuid)
 
                     # 以 puuid 优先作为唯一标识，缺失时退回 summonerId / 名字
                     key = puuid or participant.get('summonerId') or participant.get('riotIdGameName')
-                    if key is None:
-                        continue
                     # 显示名与游戏内一致（riotIdGameName），此版本 summonerName 为空
                     name = participant.get('riotIdGameName') or participant.get('summonerName') or ''
                     if not name:
-                        name = str(key)
+                        name = str(key) if key is not None else '?'
+                    is_ally = (my_team is not None and team_id is not None and team_id == my_team)
+                    is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
+
+                    game_players.append({
+                        'key': key, 'name': name, 'team_id': team_id, 'is_me': is_me,
+                        'is_ally': is_ally, 'is_enemy': is_enemy,
+                        'win': extract_win(participant, match),
+                        'kda': extract_kda(participant),
+                    })
+
+                    # 自己不计入查重聚合；key 缺失的异常记录也无法跨局聚合
+                    if is_me or key is None:
+                        continue
                     stat = players.setdefault(key, {
                         'name': name, 'count': 0, 'ally': 0, 'enemy': 0, 'games': []
                     })
-                    is_ally = (my_team is not None and team_id is not None and team_id == my_team)
-                    is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
                     stat['count'] += 1
                     if is_ally:
                         stat['ally'] += 1
@@ -853,7 +909,13 @@ class MatchHistoryWindow:
                         stat['enemy'] += 1
                     stat['games'].append(game_label)
 
-            self.event_queue.put(('render', (players, parsed)))
+                games.append({
+                    'mode': mode, 'when': when, 'label': game_label,
+                    'result': game_result, 'my_win': my_win, 'my_team': my_team,
+                    'players': game_players,
+                })
+
+            self.event_queue.put(('render', (players, parsed, games)))
         finally:
             self.event_queue.put(('finished', None))
 
@@ -877,19 +939,63 @@ class MatchHistoryWindow:
         if not self.closed:
             self.window.after(100, self._poll_queue)
 
-    def render_result(self, players, parsed):
-        """渲染统计结果（主线程）"""
+    def render_result(self, players, parsed, games):
+        """渲染逐局列表（主线程）：顶层每行一局，双击展开双方玩家子行"""
+        win_count = sum(1 for g in games if g['my_win'] is True)
+        lose_count = sum(1 for g in games if g['my_win'] is False)
         dup_count = sum(1 for s in players.values() if s['count'] > 1)
-        self.summary_var.set(f"共分析 {parsed} 局 | 遇到 {len(players)} 位玩家 | {dup_count} 位重复出现")
+        self.summary_var.set(f"共分析 {parsed} 局 | 我的战绩 {win_count}胜{lose_count}负 | "
+                             f"遇到 {len(players)} 位玩家 | {dup_count} 位重复出现")
 
         self.tree.delete(*self.tree.get_children())
-        for stat in sorted(players.values(), key=lambda s: (-s['count'], s['name'])):
-            values = (stat['name'], stat['count'], stat['ally'], stat['enemy'],
-                      '，'.join(stat['games']))
-            tags = ('dup',) if stat['count'] > 1 else ()
-            self.tree.insert('', tk.END, values=values, tags=tags)
+        for game in games:
+            # 本局遇到的重复玩家数（在分析范围内出现次数 > 1 且非自己）
+            dup_in_game = sum(1 for p in game['players']
+                              if not p['is_me'] and p['key'] in players
+                              and players[p['key']]['count'] > 1)
+            game_tags = ('win',) if game['my_win'] is True else \
+                        (('lose',) if game['my_win'] is False else ())
+            game_item = self.tree.insert('', tk.END, text=game['label'], open=False,
+                                         values=(game['result'],
+                                                 f"重复 {dup_in_game}" if dup_in_game else '',
+                                                 '', '', ''),
+                                         tags=game_tags)
+            self._insert_game_players(game_item, game, players)
 
         self._set_progress("分析完成" if parsed else "没有可分析的对局记录")
+
+    def _insert_game_players(self, game_item, game, players):
+        """在对局行下插入队伍分隔行与玩家子行（主线程）"""
+        side_labels = {100: '蓝方', 200: '红方'}
+        my_team = game.get('my_team')
+        allies = [p for p in game['players'] if p['is_me'] or p['is_ally']]
+        enemies = [p for p in game['players'] if not p['is_me'] and not p['is_ally']]
+        my_side = side_labels.get(my_team, f"队伍{my_team}" if my_team is not None else '')
+        enemy_team = next((p['team_id'] for p in enemies if p['team_id'] is not None), None)
+        enemy_side = side_labels.get(enemy_team, f"队伍{enemy_team}" if enemy_team is not None else '')
+
+        for label, group in ((f"── 己方 {my_side}".rstrip(), allies),
+                             (f"── 对方 {enemy_side}".rstrip(), enemies)):
+            self.tree.insert(game_item, tk.END, text=label, open=False, tags=('team',))
+            for p in group:
+                stat = players.get(p['key']) if p['key'] else None
+                # 出现次数/同队/对面为该玩家在分析范围内的聚合数据；自己不计入
+                count = stat['count'] if stat else ''
+                ally = stat['ally'] if stat else ''
+                enemy = stat['enemy'] if stat else ''
+                display_name = p['name'] + ('（我）' if p['is_me'] else '')
+                result = '胜利' if p['win'] else ('失败' if p['win'] is False else '')
+                tags = ('dup',) if stat and stat['count'] > 1 else ()
+                self.tree.insert(game_item, tk.END, text=display_name, open=False,
+                                 values=(result, count, ally, enemy, p['kda'] or ''),
+                                 tags=tags)
+
+    def _on_double_click(self, event):
+        """双击有子行的对局行时展开/收起；玩家子行与分隔行无子行，双击无动作"""
+        item = self.tree.identify_row(event.y)
+        if item and self.tree.get_children(item):
+            self.tree.item(item, open=not self.tree.item(item, 'open'))
+        return 'break'
 
     def analysis_finished(self):
         self.fetching = False
