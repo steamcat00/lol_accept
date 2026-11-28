@@ -28,3 +28,6 @@ dist/
 build/
 *.egg-info/
 *.zip
+# Credentials (qq-real-score 分支扫码功能的产物，等同登录凭据)
+mlol_cookie.txt
+mlol_area.json

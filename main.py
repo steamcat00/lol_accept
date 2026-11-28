@@ -749,9 +749,15 @@ class LolAutoAcceptGUI:
 
     def open_match_history_window(self):
         """打开对局记录查重窗口"""
-        if self.match_history_window is not None and self.match_history_window.winfo_exists():
-            self._bring_to_front(self.match_history_window.window)
-            return
+        win = self.match_history_window
+        if win is not None:
+            try:
+                alive = win.window.winfo_exists()  # 存在性判断必须落在内部 Tk 控件上，包装类本身没有该方法
+            except tk.TclError:
+                alive = False  # 窗口已关闭销毁
+            if alive:
+                self._bring_to_front(win.window)
+                return
         if not self.port or not self.token:
             self.log_message("对局记录查重：尚未获取到客户端信息，请确保客户端正在运行")
             messagebox.showwarning("提示", "尚未连接到客户端，请确保英雄联盟客户端正在运行后再试!")
