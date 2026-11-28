@@ -6,3 +6,11 @@ dependencies = [
     "psutil>=7.2.2",
     "websocket-client>=1.8.0",
 ]
+
+# 构建工具（运行时不需要）：nuitka 打包；pillow 供 nuitka 解析/归一化 res/*.ico
+# 用精确版本锁定当前可用组合，升级时有意为之
+[dependency-groups]
+dev = [
+    "nuitka==4.2.1",
+    "pillow==11.3.0",
+]
