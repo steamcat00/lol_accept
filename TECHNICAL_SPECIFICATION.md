@@ -123,7 +123,7 @@ graph TD
     -   关闭窗口时，`tkinter` 的 `mainloop` 结束，整个程序退出。由于后台线程是守护线程，它会随主程序的退出而结束。
 
 7.  **对局记录查重**:
-    -   主窗口点击"对局记录查重"按钮弹出独立窗口 (`MatchHistoryWindow`)，打开后自动开始分析。
+    -   主窗口点击"对局记录查重"按钮弹出独立窗口 (`MatchHistoryWindow`)，打开后自动开始分析；窗口已存在时再次点击会前置已打开的窗口（`_bring_to_front`：最小化则先还原，再置顶 200ms 强制提升后取消，不重新分析）。
     -   腾讯超级服的逐局完整名单不在 LCU 接口内（`/lol-match-history/v1/gameId/...` 等详情接口均返回 404，对局列表接口每局也只包含自己一人的身份信息，且 `/lol-match-history/v1/recently-played-summoners` 返回的是去重后的玩家清单而非逐场记录），而是通过客户端配置中的 League Edge 服务 (`match-history-query`) 获取：
         -   认证：Bearer Token 使用 LCU `/entitlements/v1/token` 返回的 `accessToken`；
         -   服务地址：从 LCU `/lol-client-config/v3/client-config/lol` 配置的 `league_edge.url` 动态读取（随平台变化，如 `https://hn1-k8s-sgp.lol.qq.com:21019`）；

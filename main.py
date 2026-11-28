@@ -666,14 +666,38 @@ class LolAutoAcceptGUI:
     def open_match_history_window(self):
         """打开对局记录查重窗口"""
         if self.match_history_window is not None and self.match_history_window.winfo_exists():
-            self.match_history_window.lift()
-            self.match_history_window.focus_force()
+            self._bring_to_front(self.match_history_window.window)
             return
         if not self.port or not self.token:
             self.log_message("对局记录查重：尚未获取到客户端信息，请确保客户端正在运行")
             messagebox.showwarning("提示", "尚未连接到客户端，请确保英雄联盟客户端正在运行后再试!")
             return
         self.match_history_window = MatchHistoryWindow(self.root, self.port, self.token)
+
+    @staticmethod
+    def _bring_to_front(win):
+        """Windows 下可靠地把已打开的 Toplevel 前置：
+        最小化时先还原（此时 lift 无可见效果）；再以"置顶一瞬间"绕过系统对
+        非激活窗口的提升限制，200ms 后取消置顶，不会留下"总在最前"。"""
+        try:
+            if win.state() == 'iconic':
+                win.deiconify()
+        except tk.TclError:
+            pass
+        win.lift()
+        win.focus_force()
+        try:
+            win.attributes('-topmost', True)
+
+            def _cancel_topmost():
+                try:
+                    win.attributes('-topmost', False)
+                except tk.TclError:
+                    pass
+
+            win.after(200, _cancel_topmost)
+        except tk.TclError:
+            pass
 
 
 class MatchHistoryWindow:
