@@ -54,7 +54,7 @@ def get_client_info():
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
 
-        print("未找到LeagueClientUx进程或端口/token信息")
+        # 监听循环每 5 秒轮询一次，此处不打印以免控制台刷屏（界面日志已有“等待客户端启动...”提示）
         return None, None
 
     except Exception as e:
@@ -218,6 +218,7 @@ class LolAutoAcceptGUI:
         self.ready_check_state = None  # 最近一次收到的准备确认状态
         self.accept_scheduled = False  # 是否已调度本次匹配的延迟接受
         self.match_history_window = None  # 对局记录查重窗口
+        self._log_times = {}  # 各消息上次输出的时间，用于相同消息节流防刷屏
 
         # 状态映射
         self.status_mapping = {
@@ -369,6 +370,12 @@ class LolAutoAcceptGUI:
         return True
 
     def log_message(self, message):
+        # 相同消息 10 秒内只记录一次，避免轮询/重连场景重复刷屏
+        now = time.time()
+        if now - self._log_times.get(message, 0) < 10:
+            return
+        self._log_times[message] = now
+
         self.log_text.config(state=tk.NORMAL)
         self.log_text.insert(tk.END, f"[{time.strftime('%H:%M:%S')}] {message}\n")
         self.log_text.see(tk.END)
@@ -429,6 +436,7 @@ class LolAutoAcceptGUI:
             return
 
         self.is_running = True
+        self._log_times.clear()  # 重新监听时允许提示消息重新输出
 
         # 在新线程中运行监听循环
         self.listener_thread = threading.Thread(target=self.listen_loop, daemon=True)
@@ -457,17 +465,24 @@ class LolAutoAcceptGUI:
         if websocket is None:
             self.log_message("缺少 websocket-client 库，无法启动监听! 请执行: uv sync 或 pip install websocket-client")
             return
+        if psutil is None:
+            self.log_message("缺少 psutil 库，无法启动监听! 请执行: uv sync 或 pip install psutil")
+            return
 
+        waiting_logged = False  # 避免“等待客户端启动...”重复刷屏
         while self.is_running:
             try:
                 # 每次连接前重新获取凭据（客户端重启会更换端口和token）
                 port, token = get_client_info()
                 if not port or not token:
                     self.port = self.token = None
-                    self.log_message("等待客户端启动...")
+                    if not waiting_logged:
+                        self.log_message("等待客户端启动...")
+                        waiting_logged = True
                     time.sleep(5)
                     continue
 
+                waiting_logged = False
                 self.port, self.token = port, token
                 self.log_message(f"成功获取客户端信息(端口: {port})，正在建立 WebSocket 连接...")
                 self.run_websocket(port, token)  # 阻塞直到连接断开
