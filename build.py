@@ -5,18 +5,26 @@
 import subprocess
 import sys
 import os
+import shutil
+import tempfile
 
 PROJECT_NAME = "lol_accept"
 MAIN_SCRIPT = "main.py"
 ICON_FILE = "res/zilean_transparent.ico"
 OUTPUT_DIR = "dist"
+# Nuitka 构建树必须放纯 ASCII 路径：链接参数过长时 scons 把参数写入 response
+# 文件（固定 UTF-8 编码），而 link.exe 按系统 ANSI(GBK) 读取，含中文的项目路径
+# （含其 8.3 短名）会被解码成乱码导致 LNK1104。编译阶段不受影响，因此只在
+# 临时目录构建，成功后把 exe 拷回 OUTPUT_DIR。
+BUILD_DIR = os.path.join(tempfile.gettempdir(), "lol_accept_build")
 PYTHON = ".venv\\Scripts\\python.exe"
 
 def main():
     print(f"[INFO] 正在使用 Nuitka 打包 {PROJECT_NAME}.exe ...")
     print(f"[INFO] 主脚本: {MAIN_SCRIPT}")
     print(f"[INFO] 图标文件: {ICON_FILE}")
-    print(f"[INFO] 输出目录: {OUTPUT_DIR}")
+    print(f"[INFO] 构建目录: {BUILD_DIR}")
+    print(f"[INFO] 产物目录: {os.path.abspath(OUTPUT_DIR)}")
     print()
 
     if not os.path.exists(MAIN_SCRIPT):
@@ -37,7 +45,7 @@ def main():
         "--enable-plugin=tk-inter",
         *icon_arg,
         f"--output-filename={PROJECT_NAME}.exe",
-        f"--output-dir={OUTPUT_DIR}",
+        f"--output-dir={BUILD_DIR}",
         "--assume-yes-for-downloads",
         "--remove-output",
         MAIN_SCRIPT,
@@ -52,8 +60,18 @@ def main():
         return result.returncode
 
     print()
-    print("[SUCCESS] 打包完成！")
+    print("[SUCCESS] 打包完成，拷贝产物 ...")
+    built_path = os.path.join(BUILD_DIR, f"{PROJECT_NAME}.exe")
+    if not os.path.exists(built_path):
+        print(f"[ERROR] 构建产物缺失: {built_path}")
+        return 1
     output_path = os.path.join(OUTPUT_DIR, f"{PROJECT_NAME}.exe")
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    try:
+        shutil.copy2(built_path, output_path)
+    except PermissionError:
+        print(f"[ERROR] 无法写入 {output_path}（旧 exe 可能正在运行）")
+        return 1
     print(f"[OUTPUT] {output_path}")
 
     if os.path.exists(output_path):
