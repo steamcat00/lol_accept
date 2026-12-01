@@ -2,6 +2,7 @@ import subprocess
 import re
 import base64
 import json
+import math
 import queue
 import time
 import urllib.request
@@ -243,17 +244,77 @@ def _score_num(value):
         return 0
     return value
 
-def _score_norm(value, cap):
-    """把指标归一化到 0~1（软上限封顶），异常值记 0"""
-    return min(_score_num(value) / cap, 1.0)
+# —— 单局评分：移植 winer 项目（github.com/sunerpy/winer，MIT）对照 WeGame 校准的公式 ——
+# 各项指标与全场 10 人人均值对比（单项目封顶 3 倍）加权平均，经逻辑曲线映射：
+# 全场平均水平=6.0，1.25 倍平均=8.0，0.75 倍=3.6；权重为 winer 作者用 126 场峡谷 /
+# 139 场大乱斗的 WeGame 实际打分拟合（MVP/SVP 一致率约 85%/83%），本工具再按实测
+# WeGame 展示刻度做线性标定。
+SCORE_WEIGHTS_RIFT = {  # 召唤师峡谷及派生模式（含迅捷玩法）：计补刀/视野，不计控制时长
+    'kills': 0.12, 'assists': 0.09, 'damage': 0.09, 'tanked': 0.05,
+    'gold': 0.36, 'minions': 0.06, 'vision': 0.04, 'survival': 0.19,
+}
+SCORE_WEIGHTS_ARAM = {  # 大乱斗：无补刀/视野，计控制时长（未按英雄定位细分，用基准权重）
+    'kills': 0.09, 'assists': 0.09, 'damage': 0.10, 'tanked': 0.09,
+    'gold': 0.34, 'cc': 0.01, 'survival': 0.22,
+}
+SCORE_CAP = 3.0          # 单项最高按全场人均的 3 倍封顶
+SCORE_MEANINGFUL = 1.0   # 全场均值低于此数的指标不计入（权重同时移出分母）
+SCORE_STEEPNESS = 4.0
+SCORE_CENTRE = 1.0 - 0.4054651081081644 / SCORE_STEEPNESS  # ln(1.5)/4，使平均倍数恰得 6.0
+# 展示刻度：按 2026-11-29 两局迅捷玩法（GZ100_601053311138 胜方 5 人 + GZ100_601053341363
+# 败方 5 人）共 10 个 WeGame 实际评分最小二乘拟合（MAE 0.9 分；试过叠加胜负偏移项无增益）。
+# 样本少、两端外推失真，评分下限截为 1.0；对照样本充足后可重标。
+WG_SCALE_A = 1.476
+WG_SCALE_B = 0.345
+
+def _score_stats(participant):
+    """汇总评分所需的原始统计，缺字段记 0"""
+    return {
+        'kills': _score_num(participant.get('kills')),
+        'assists': _score_num(participant.get('assists')),
+        'damage': _score_num(participant.get('totalDamageDealtToChampions')),
+        'tanked': _score_num(participant.get('totalDamageTaken')),
+        'gold': _score_num(participant.get('goldEarned')),
+        'minions': (_score_num(participant.get('totalMinionsKilled'))
+                    + _score_num(participant.get('neutralMinionsKilled'))),
+        'vision': _score_num(participant.get('visionScore')),
+        'cc': _score_num(participant.get('timeCCingOthers')),
+        'deaths': _score_num(participant.get('deaths')),
+        'heal': (_score_num(participant.get('totalHealsOnTeammates'))
+                 + _score_num(participant.get('totalDamageShieldedOnTeammates'))),
+    }
+
+def _score_raw(participant, stat, average, weights):
+    """winer 公式的 0-10 原始分（未做 WeGame 展示刻度标定）"""
+    total = weight_sum = 0.0
+    for key, weight in weights.items():
+        usual = average['deaths'] if key == 'survival' else average[key]
+        if usual < SCORE_MEANINGFUL:
+            continue  # 全场均值过低的指标不计入（权重同时移出分母）
+        if key == 'survival':
+            ratio = (usual + 1.0) / (stat['deaths'] + 1.0)  # 存活按死亡数反比
+        else:
+            ratio = stat[key] / usual
+        total += weight * min(ratio, SCORE_CAP)
+        weight_sum += weight
+    score = (10.0 / (1.0 + math.exp(-SCORE_STEEPNESS * (total / weight_sum - SCORE_CENTRE)))
+             if weight_sum else 0.0)
+    # 治疗/护盾加分：仅高于全场人均的部分计入，辅助定位权重更高，不进加权分母
+    if average['heal'] >= SCORE_MEANINGFUL:
+        over = min(stat['heal'] / average['heal'], SCORE_CAP) - 1.0
+        if over > 0:
+            support = participant.get('teamPosition') == 'UTILITY'
+            score += (0.04 if support else 0.01) * over
+    return score
 
 def compute_match_scores(match, participants):
-    """按 SUMMARY 全量统计近似计算每名玩家评分，并评定 MVP/SVP（胜败双方各自最高分）。
+    """按 SUMMARY 全量统计计算每名玩家评分，并评定 MVP/SVP（胜败双方各自最高分）。
 
     WeGame 原始评分（game_score/is_mvp/is_svp）只随 WeGame/掌盟登录态下发，独立工具
-    拿不到（掌盟公开接口实测返回 1001），故按社区共识口径本地近似：KDA/参团率/输出
-    占比/承伤占比/视野/补刀/经济占比加权，叠加胜负、一血与多杀加成。数值为工具自算，
-    仅供快速判断“谁是这局的关键玩家”，与客户端弹窗评分可能不一致。
+    拿不到（掌盟公开接口实测返回 1001）。本公式移植自 winer 项目（MIT）对照 WeGame
+    校准的权重，再按实测 WeGame 展示刻度线性标定。
+    已知近似：大乱斗未按英雄定位细分权重；治疗加分的"辅助"以 teamPosition=UTILITY
+    代理英雄定位；评分极低段截为 1.0。数值仅供快速判断"谁是这局的关键玩家"。
     返回与 participants 等长的列表，元素为 {'score': float, 'badge': 'MVP'|'SVP'|''}；
     重开局不评分（与客户端一致），元素为 None。
     """
@@ -261,47 +322,14 @@ def compute_match_scores(match, participants):
     if n == 0 or detect_remake(match):
         return [None] * n
 
-    # 时长（秒）：match.gameDuration → 参与者 timePlayed 最大值；毫秒归一化
-    duration = match.get('gameDuration')
-    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
-        times = [_score_num(p.get('timePlayed')) for p in participants]
-        duration = max(times) if times else 0
-    if duration > 10 ** 5:  # 毫秒归一化为秒
-        duration /= 1000.0
-    minutes = max(duration / 60.0, 1.0)
-
-    # 各队聚合：总击杀（参团率分母）与输出/承伤/经济总量（占比分母）
-    teams = {}
-    for p in participants:
-        agg = teams.setdefault(p.get('teamId'), {'kills': 0, 'dmg': 0, 'taken': 0, 'gold': 0})
-        agg['kills'] += _score_num(p.get('kills'))
-        agg['dmg'] += _score_num(p.get('totalDamageDealtToChampions'))
-        agg['taken'] += _score_num(p.get('totalDamageTaken'))
-        agg['gold'] += _score_num(p.get('goldEarned'))
+    weights = SCORE_WEIGHTS_ARAM if match.get('queueId') == 450 else SCORE_WEIGHTS_RIFT
+    stats = [_score_stats(p) for p in participants]
+    average = {key: sum(s[key] for s in stats) / n for key in stats[0]}
 
     raw = []
-    for p in participants:
-        kills = _score_num(p.get('kills'))
-        deaths = _score_num(p.get('deaths'))
-        assists = _score_num(p.get('assists'))
-        agg = teams.get(p.get('teamId'), {'kills': 0, 'dmg': 0, 'taken': 0, 'gold': 0})
-        cs = _score_num(p.get('totalMinionsKilled')) + _score_num(p.get('neutralMinionsKilled'))
-        base = (0.25 * _score_norm((kills + assists) / max(deaths, 1), 6.0)          # KDA
-                + 0.16 * _score_norm((kills + assists) / max(agg['kills'], 1), 0.80)  # 参团率
-                + 0.21 * _score_norm(_score_num(p.get('totalDamageDealtToChampions')),
-                                     max(agg['dmg'], 1) * 0.33)                      # 输出占比
-                + 0.08 * _score_norm(_score_num(p.get('totalDamageTaken')),
-                                     max(agg['taken'], 1) * 0.36)                    # 承伤占比
-                + 0.10 * _score_norm(_score_num(p.get('visionScore')) / minutes, 1.6)  # 视野/分
-                + 0.12 * _score_norm(cs / minutes, 9.5)                             # 补刀/分
-                + 0.08 * _score_norm(_score_num(p.get('goldEarned')),
-                                     max(agg['gold'], 1) * 0.30))                   # 经济占比
-        bonus = 0.3 if extract_win(p, match) else 0.0                               # 胜负加成
-        if p.get('firstBloodKill'):
-            bonus += 0.2                                                            # 一血
-        bonus += (0.15 * _score_num(p.get('doubleKills')) + 0.4 * _score_num(p.get('tripleKills'))
-                  + 0.7 * _score_num(p.get('quadraKills')) + 1.0 * _score_num(p.get('pentaKills')))
-        raw.append(round(5.6 + (base * 10 - 5.6) * 1.35 + bonus, 1))
+    for participant, stat in zip(participants, stats):
+        score = _score_raw(participant, stat, average, weights)
+        raw.append(round(max(WG_SCALE_A * score + WG_SCALE_B, 1.0), 1))
 
     win_flags = [extract_win(p, match) for p in participants]
     result = []
@@ -896,8 +924,8 @@ class MatchHistoryWindow:
         ttk.Label(main_frame,
                   text="说明: 数据来自官方战绩服务（League Edge），每行为一局（绿色=胜利，红色=失败，灰色=重开），"
                        "双击展开双方玩家；子行统计该玩家在分析范围内的出现次数（黄色行即重复出现的玩家）；"
-                       "评分为本工具按该局全量数据（KDA/参团/输出/承伤/视野/补刀/经济等）自算，"
-                       "MVP/SVP 即胜败双方各自最高分，非客户端弹窗的官方评分。",
+                       "评分采用 winer 对照 WeGame 校准的权重（经济/存活/击杀/助攻/伤害/承伤/补刀/视野等与"
+                       "全场人均对比）并按实测 WeGame 刻度标定，MVP/SVP 即胜败双方各自最高分，非官方评分。",
                   foreground='#888888', wraplength=860).pack(anchor=tk.W, pady=(6, 0))
 
     def start_analysis(self):
