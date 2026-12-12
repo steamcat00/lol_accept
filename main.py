@@ -215,6 +215,42 @@ def extract_kda(participant):
         values.append(int(value))
     return "{}/{}/{}".format(*values)
 
+def load_champion_names(port, token):
+    """从客户端游戏数据读取英雄中文名映射 {championId: '称号·本名'}（如 '盲僧·李青'），失败返回空字典。
+
+    SUMMARY 自带的 championName 只是英文内部名（如 LeeSin）；中文称谓取自客户端本地资源，
+    随客户端版本同步。映射取不到不影响分析，英雄列由 extract_champion 逐级回退。
+    """
+    status, data = lcu_request(port, token, 'GET', '/lol-game-data/assets/v1/champion-summary.json',
+                               timeout=10)
+    if status != 200 or not isinstance(data, list):
+        return {}
+    names = {}
+    for champion in data:
+        if not isinstance(champion, dict):
+            continue
+        champion_id = champion.get('id')
+        if isinstance(champion_id, bool) or not isinstance(champion_id, int):
+            continue
+        title = champion.get('name')
+        real = champion.get('description')
+        title = title.strip() if isinstance(title, str) else ''
+        real = real.strip() if isinstance(real, str) else ''
+        names[champion_id] = f"{title}·{real}" if title and real else (title or real)
+    return names
+
+def extract_champion(participant, champion_names):
+    """防御式提取玩家所用英雄的显示名：中文映射 → SUMMARY 英文名 → 英雄{ID}，均无则返回空串"""
+    champion_id = participant.get('championId')
+    if isinstance(champion_id, int) and not isinstance(champion_id, bool):
+        name = champion_names.get(champion_id)
+        if name:
+            return name
+    name = participant.get('championName')
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return f"英雄{champion_id}" if champion_id is not None else ''
+
 def detect_remake(match):
     """判断对局是否为重开（early surrender / IGNB）。
 
@@ -426,11 +462,11 @@ class LolAutoAcceptGUI:
         self.style.theme_use('clam')
 
         # 自定义样式
-        self.style.configure('Title.TLabel', font=('Arial', 16, 'bold'), foreground='#333333')
-        self.style.configure('Status.TLabel', font=('Arial', 12, 'bold'), foreground='#333333')
-        self.style.configure('Section.TLabelframe', font=('Arial', 10, 'bold'))
-        self.style.configure('Custom.TEntry', font=('Arial', 10))
-        self.style.configure('Switch.TLabel', font=('Arial', 10, 'bold'))
+        self.style.configure('Title.TLabel', font=('Microsoft YaHei UI', 16, 'bold'), foreground='#333333')
+        self.style.configure('Status.TLabel', font=('Microsoft YaHei UI', 12, 'bold'), foreground='#333333')
+        self.style.configure('Section.TLabelframe', font=('Microsoft YaHei UI', 10, 'bold'))
+        self.style.configure('Custom.TEntry', font=('Microsoft YaHei UI', 10))
+        self.style.configure('Switch.TLabel', font=('Microsoft YaHei UI', 10, 'bold'))
 
         # 主框架
         main_frame = ttk.Frame(self.root, padding="15")
@@ -462,15 +498,15 @@ class LolAutoAcceptGUI:
         delay_inner_frame = ttk.Frame(delay_frame)
         delay_inner_frame.pack(fill=tk.X)
 
-        ttk.Label(delay_inner_frame, text="延迟(秒):", font=('Arial', 10)).pack(side=tk.LEFT)
+        ttk.Label(delay_inner_frame, text="延迟(秒):", font=('Microsoft YaHei UI', 10)).pack(side=tk.LEFT)
 
         self.delay_var = tk.StringVar(value="5")
         self.delay_entry = ttk.Entry(delay_inner_frame, textvariable=self.delay_var, width=10,
-                                    font=('Arial', 10))
+                                    font=('Microsoft YaHei UI', 10))
         self.delay_entry.pack(side=tk.LEFT, padx=(10, 0))
 
         ttk.Label(delay_frame, text="(检测到匹配后延迟多少秒接受)",
-                  font=('Arial', 9), foreground='#888888').pack(anchor=tk.W, pady=(4, 0))
+                  font=('Microsoft YaHei UI', 9), foreground='#888888').pack(anchor=tk.W, pady=(4, 0))
 
         # 开关控制框架
         switch_frame = ttk.LabelFrame(left_frame, text="自动接受匹配", padding="15", style='Section.TLabelframe')
@@ -479,7 +515,7 @@ class LolAutoAcceptGUI:
         switch_inner_frame = ttk.Frame(switch_frame)
         switch_inner_frame.pack(fill=tk.X)
 
-        ttk.Label(switch_inner_frame, text="关闭", font=('Arial', 10)).pack(side=tk.LEFT)
+        ttk.Label(switch_inner_frame, text="关闭", font=('Microsoft YaHei UI', 10)).pack(side=tk.LEFT)
 
         # 开关滑块 (0=关闭, 1=开启)
         self.switch_var = tk.IntVar(value=1)  # 默认设置为开启
@@ -490,10 +526,10 @@ class LolAutoAcceptGUI:
                                     activebackground='#0078d7', relief='flat')
         self.switch_scale.pack(side=tk.LEFT, padx=10)
 
-        ttk.Label(switch_inner_frame, text="开启", font=('Arial', 10)).pack(side=tk.LEFT)
+        ttk.Label(switch_inner_frame, text="开启", font=('Microsoft YaHei UI', 10)).pack(side=tk.LEFT)
 
         self.switch_status_label = ttk.Label(switch_inner_frame, text="已开启",
-                                            font=('Arial', 10, 'bold'), foreground='#008000')
+                                            font=('Microsoft YaHei UI', 10, 'bold'), foreground='#008000')
         self.switch_status_label.pack(side=tk.LEFT, padx=(10, 0))
 
         # 绑定开关事件
@@ -514,7 +550,7 @@ class LolAutoAcceptGUI:
         log_text_frame.pack(fill=tk.BOTH, expand=True)
 
         self.log_text = tk.Text(log_text_frame, height=10, state=tk.DISABLED,
-                               font=("Consolas", 9), wrap=tk.WORD)
+                               font=('Microsoft YaHei UI', 9), wrap=tk.WORD)
         log_scrollbar = ttk.Scrollbar(log_text_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scrollbar.set)
 
@@ -831,6 +867,9 @@ class MatchHistoryWindow:
         1200: '闪击战', 1300: '云顶', 1400: '终极闪击', 1700: '斗魂竞技场',
     }
 
+    # 队伍 ID -> 阵营名称映射，未覆盖的显示"队伍{ID}"
+    SIDE_NAMES = {100: '蓝方', 200: '红方'}
+
     def __init__(self, master, port, token):
         self.port = port
         self.token = token
@@ -876,16 +915,17 @@ class MatchHistoryWindow:
         # 汇总信息
         self.summary_var = tk.StringVar(value="")
         ttk.Label(main_frame, textvariable=self.summary_var,
-                  font=('Arial', 10, 'bold'), foreground='#333333').pack(anchor=tk.W, pady=(0, 8))
+                  font=('Microsoft YaHei UI', 10, 'bold'), foreground='#333333').pack(anchor=tk.W, pady=(0, 8))
 
         # 结果表格
         tree_frame = ttk.Frame(main_frame)
         tree_frame.pack(fill=tk.BOTH, expand=True)
 
         # 树形表格：顶层每行一局（双击展开双方玩家子行），#0 为层级列（自动缩进）
-        columns = ('result', 'count', 'ally', 'enemy', 'kda', 'score')
+        columns = ('champion', 'result', 'count', 'ally', 'enemy', 'kda', 'score')
         self.tree = ttk.Treeview(tree_frame, columns=columns, show='tree headings')
         self.tree.heading('#0', text='对局 / 玩家', anchor=tk.W)
+        self.tree.heading('champion', text='英雄')
         self.tree.heading('result', text='胜负')
         self.tree.heading('count', text='出现次数')
         self.tree.heading('ally', text='同队')
@@ -893,6 +933,7 @@ class MatchHistoryWindow:
         self.tree.heading('kda', text='KDA')
         self.tree.heading('score', text='评分')
         self.tree.column('#0', width=220, anchor=tk.W)
+        self.tree.column('champion', width=140, anchor=tk.CENTER)
         self.tree.column('result', width=70, anchor=tk.CENTER)
         self.tree.column('count', width=70, anchor=tk.CENTER)
         self.tree.column('ally', width=55, anchor=tk.CENTER)
@@ -961,7 +1002,10 @@ class MatchHistoryWindow:
                 return
             my_puuid = me['puuid']
 
-            # 2. 战绩服务凭据与地址：
+            # 2. 英雄中文名映射（取不到不影响分析，英雄列回退显示英文名）
+            champion_names = load_champion_names(self.port, self.token)
+
+            # 3. 战绩服务凭据与地址：
             #    腾讯超级服的逐局名单不在 LCU 接口内（详情接口均 404），客户端通过
             #    League Edge 服务（match-history-query）获取，认证使用 entitlements accessToken
             status, ent = lcu_request(self.port, self.token, 'GET', '/entitlements/v1/token')
@@ -981,7 +1025,7 @@ class MatchHistoryWindow:
                 self.event_queue.put(('error', "无法从客户端配置中获取战绩服务地址"))
                 return
 
-            # 3. 对局列表（返回 HN1_xxx 格式的 matchId 数组，实时、含最新对局）
+            # 4. 对局列表（返回 HN1_xxx 格式的 matchId 数组，实时、含最新对局）
             status, match_ids = edge_request(
                 edge_host, access_token, 'GET',
                 f'/match-history-query/v1/products/lol/player/{my_puuid}'
@@ -990,7 +1034,7 @@ class MatchHistoryWindow:
                 self.event_queue.put(('error', f"无法获取对局列表 (HTTP {status})"))
                 return
 
-            # 4. 并发获取每局 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
+            # 5. 并发获取每局 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
             players = {}
             games = []  # 逐局信息（最新在前）：胜负 + 双方玩家，供对局列表渲染
             parsed = 0
@@ -1071,6 +1115,7 @@ class MatchHistoryWindow:
                     game_players.append({
                         'key': key, 'name': name, 'team_id': team_id, 'is_me': is_me,
                         'is_ally': is_ally, 'is_enemy': is_enemy,
+                        'champion': extract_champion(participant, champion_names),
                         'win': extract_win(participant, match),
                         'kda': extract_kda(participant),
                         'score': entry['score'] if entry else None,
@@ -1148,7 +1193,8 @@ class MatchHistoryWindow:
                 game_tags = ()
             own = next((p for p in game['players'] if p['is_me']), None)
             game_item = self.tree.insert('', tk.END, text=game['label'], open=False,
-                                         values=(game['result'],
+                                         values=(own['champion'] if own else '',
+                                                 game['result'],
                                                  f"重复 {dup_in_game}" if dup_in_game else '',
                                                  '', '', '',
                                                  format_score_text(own['score'], own['badge']) if own else ''),
@@ -1157,38 +1203,56 @@ class MatchHistoryWindow:
 
         self._set_progress("分析完成" if parsed else "没有可分析的对局记录")
 
+    @classmethod
+    def _side_name(cls, team_id):
+        """队伍的阵营显示名（蓝方/红方），未知队伍显示"队伍{ID}"，无队伍信息返回空"""
+        if team_id is None:
+            return ''
+        return cls.SIDE_NAMES.get(team_id, f"队伍{team_id}")
+
+    @classmethod
+    def _divider_label(cls, my_team, enemy_team):
+        """两组玩家之间唯一分隔行的文本：▲ 指向上方的己方组，▼ 指向下方的敌方组"""
+        my_side = cls._side_name(my_team)
+        enemy_side = cls._side_name(enemy_team)
+        left = "▲ 己方" + (f" {my_side}" if my_side else '')
+        right = "▼ 敌方" + (f" {enemy_side}" if enemy_side else '')
+        return f"{left}\u3000\u3000\u3000\u3000{right}"
+
+    def _insert_player_row(self, game_item, game, p, players):
+        """插入一名玩家的子行（主线程）"""
+        stat = players.get(p['key']) if p['key'] else None
+        # 出现次数/同队/对面为该玩家在分析范围内的聚合数据；自己不计入
+        count = stat['count'] if stat else ''
+        ally = stat['ally'] if stat else ''
+        enemy = stat['enemy'] if stat else ''
+        display_name = p['name'] + ('（我）' if p['is_me'] else '')
+        # 重开局全员显示"重开"；否则按该玩家本局胜负着色
+        result = '重开' if game.get('is_remake') else \
+            ('胜利' if p['win'] else ('失败' if p['win'] is False else ''))
+        tags = ()
+        if stat and stat['count'] > 1:
+            tags += ('dup',)
+        if p['badge']:
+            tags += ('mvp',)  # MVP/SVP 行金色标注（列内也带文字）
+        self.tree.insert(game_item, tk.END, text=display_name, open=False,
+                         values=(p['champion'], result, count, ally, enemy, p['kda'] or '',
+                                 format_score_text(p['score'], p['badge'])),
+                         tags=tags)
+
     def _insert_game_players(self, game_item, game, players):
-        """在对局行下插入队伍分隔行与玩家子行（主线程）"""
-        side_labels = {100: '蓝方', 200: '红方'}
-        my_team = game.get('my_team')
+        """在对局行下插入双方玩家子行：己方在上、分隔行居中、敌方在下（主线程）"""
         allies = [p for p in game['players'] if p['is_me'] or p['is_ally']]
         enemies = [p for p in game['players'] if not p['is_me'] and not p['is_ally']]
-        my_side = side_labels.get(my_team, f"队伍{my_team}" if my_team is not None else '')
         enemy_team = next((p['team_id'] for p in enemies if p['team_id'] is not None), None)
-        enemy_side = side_labels.get(enemy_team, f"队伍{enemy_team}" if enemy_team is not None else '')
 
-        for label, group in ((f"── 己方 {my_side}".rstrip(), allies),
-                             (f"── 对方 {enemy_side}".rstrip(), enemies)):
-            self.tree.insert(game_item, tk.END, text=label, open=False, tags=('team',))
-            for p in group:
-                stat = players.get(p['key']) if p['key'] else None
-                # 出现次数/同队/对面为该玩家在分析范围内的聚合数据；自己不计入
-                count = stat['count'] if stat else ''
-                ally = stat['ally'] if stat else ''
-                enemy = stat['enemy'] if stat else ''
-                display_name = p['name'] + ('（我）' if p['is_me'] else '')
-                # 重开局全员显示"重开"；否则按该玩家本局胜负着色
-                result = '重开' if game.get('is_remake') else \
-                    ('胜利' if p['win'] else ('失败' if p['win'] is False else ''))
-                tags = ()
-                if stat and stat['count'] > 1:
-                    tags += ('dup',)
-                if p['badge']:
-                    tags += ('mvp',)  # MVP/SVP 行金色标注（列内也带文字）
-                self.tree.insert(game_item, tk.END, text=display_name, open=False,
-                                 values=(result, count, ally, enemy, p['kda'] or '',
-                                         format_score_text(p['score'], p['badge'])),
-                                 tags=tags)
+        for p in allies:
+            self._insert_player_row(game_item, game, p, players)
+        # 分隔行夹在两组之间：▲ 指向上方的己方组，▼ 指向下方的敌方组
+        self.tree.insert(game_item, tk.END, text=self._divider_label(game.get('my_team'), enemy_team),
+                         open=False, tags=('team',))
+        for p in enemies:
+            self._insert_player_row(game_item, game, p, players)
 
     def _on_double_click(self, event):
         """双击有子行的对局行时展开/收起；玩家子行与分隔行无子行，双击无动作"""
