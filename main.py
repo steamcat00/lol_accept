@@ -397,7 +397,14 @@ def get_resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 def get_app_data_dir():
-    """缓存等可写数据的目录：打包后为 exe 所在目录，开发环境为脚本目录"""
+    """缓存等可写数据的目录：程序入口（exe/脚本）所在目录
+
+    Nuitka onefile 模式下 sys.frozen 不生效、__file__ 与 sys.executable 都指向
+    临时解包目录，只有 sys.argv[0] 仍指向用户实际启动的 exe，因此优先按它取目录。
+    """
+    argv0 = sys.argv[0] if getattr(sys, 'argv', None) else ''
+    if argv0:
+        return os.path.dirname(os.path.abspath(argv0))
     if getattr(sys, 'frozen', False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
@@ -1077,7 +1084,7 @@ class MatchHistoryWindow:
         try:
             cache = load_match_cache(self.cache_path)
             if not cache:
-                self.event_queue.put(('progress', "客户端未运行，且没有本地缓存；启动游戏后点击「开始分析」"))
+                self.event_queue.put(('progress', f"客户端未运行，且程序目录缺少 {self.CACHE_FILE}；启动游戏后点击「开始分析」"))
                 return
             players, parsed, games = self.build_analysis(
                 cache['matches'], cache['my_puuid'], cache['champion_names'])
