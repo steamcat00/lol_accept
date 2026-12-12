@@ -396,6 +396,59 @@ def get_resource_path(relative_path):
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
+def get_app_data_dir():
+    """缓存等可写数据的目录：打包后为 exe 所在目录，开发环境为脚本目录"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+def save_match_cache(path, my_puuid, champion_names, matches):
+    """把最近一次成功拉取的对局原始数据写入缓存；失败静默（缓存不属于主流程）"""
+    data = {
+        'version': 1,
+        'fetched_at': time.time(),
+        'my_puuid': my_puuid,
+        'champion_names': {str(k): v for k, v in champion_names.items()},
+        'matches': matches,
+    }
+    tmp_path = path + '.tmp'
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp_path, path)  # 先写临时文件再替换，避免留下半截缓存
+    except OSError:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+def load_match_cache(path):
+    """读取缓存（客户端未运行时的浏览数据）；文件缺失/损坏/版本不符返回 None"""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return None
+    matches = data.get('matches')
+    if not isinstance(matches, list) or not matches:
+        return None
+    champion_names = {}
+    if isinstance(data.get('champion_names'), dict):
+        for key, value in data['champion_names'].items():
+            if isinstance(value, str):
+                try:
+                    champion_names[int(key)] = value
+                except (TypeError, ValueError):
+                    continue
+    fetched_at = data.get('fetched_at')
+    return {
+        'my_puuid': data.get('my_puuid'),
+        'champion_names': champion_names,
+        'matches': [m for m in matches if isinstance(m, dict)],
+        'fetched_at': fetched_at if isinstance(fetched_at, (int, float)) else None,
+    }
 
 class LolAutoAcceptGUI:
     def __init__(self, root):
@@ -812,7 +865,7 @@ class LolAutoAcceptGUI:
             self.log_message("接受匹配失败!")
 
     def open_match_history_window(self):
-        """打开对局记录查重窗口"""
+        """打开对局记录查重窗口（客户端未运行时可浏览上次缓存的记录）"""
         win = self.match_history_window
         if win is not None:
             try:
@@ -822,10 +875,6 @@ class LolAutoAcceptGUI:
             if alive:
                 self._bring_to_front(win.window)
                 return
-        if not self.port or not self.token:
-            self.log_message("对局记录查重：尚未获取到客户端信息，请确保客户端正在运行")
-            messagebox.showwarning("提示", "尚未连接到客户端，请确保英雄联盟客户端正在运行后再试!")
-            return
         self.match_history_window = MatchHistoryWindow(self.root, self.port, self.token)
 
     @staticmethod
@@ -860,6 +909,9 @@ class MatchHistoryWindow:
     # 获取单局 SUMMARY 的并发请求数
     FETCH_CONCURRENCY = 8
 
+    # 最近一次成功分析结果的本地缓存文件名（存放在程序目录，客户端未运行时供浏览）
+    CACHE_FILE = 'match_history_cache.json'
+
     # 常见队列模式名称映射（queueId -> 显示名），未覆盖的显示"模式{ID}"
     QUEUE_NAMES = {
         400: '匹配', 410: '匹配', 420: '单双排', 430: '匹配', 440: '灵活排',
@@ -876,6 +928,7 @@ class MatchHistoryWindow:
         self.closed = False  # 窗口是否已关闭（工作线程据此中止）
         self.fetching = False  # 是否正在分析
         self.event_queue = queue.Queue()  # 工作线程 -> 主线程 的事件队列
+        self.cache_path = os.path.join(get_app_data_dir(), self.CACHE_FILE)
 
         self.window = tk.Toplevel(master)
         self.window.title("对局记录查重")
@@ -888,8 +941,8 @@ class MatchHistoryWindow:
 
         self.build_ui()
         self._poll_queue()  # 启动主线程轮询，处理工作线程的进度/结果
-        # 打开后自动开始分析
-        self.window.after(300, self.start_analysis)
+        # 打开后自动开始：客户端在线则拉取最新数据，离线则载入上次缓存
+        self.window.after(300, self.auto_start)
 
     def build_ui(self):
         main_frame = ttk.Frame(self.window, padding="10")
@@ -973,6 +1026,11 @@ class MatchHistoryWindow:
         if self.fetching or self.closed:
             return
         if not self.port or not self.token:
+            # 客户端可能在窗口打开之后才启动，点击分析时重新探测一次
+            port, token = get_client_info()
+            if port and token:
+                self.port, self.token = port, token
+        if not self.port or not self.token:
             messagebox.showwarning("提示", "尚未获取到客户端信息，请确保英雄联盟客户端正在运行!", parent=self.window)
             return
         try:
@@ -991,6 +1049,44 @@ class MatchHistoryWindow:
 
         # 在后台线程中执行网络请求，避免卡住界面
         threading.Thread(target=self.analysis_worker, args=(count,), daemon=True).start()
+
+    def auto_start(self):
+        """打开窗口后自动开始：探测到客户端则分析最新对局，否则载入上次缓存"""
+        port, token = get_client_info()  # 窗口可能先于客户端启动，在线状态以打开时探测为准
+        if port and token:
+            self.port, self.token = port, token
+        if self.port and self.token:
+            self.start_analysis()
+        else:
+            self.load_cache()
+
+    def load_cache(self):
+        """客户端未运行时，载入上次成功分析的对局缓存"""
+        if self.fetching or self.closed:
+            return
+        self.fetching = True
+        self.analyze_button.config(state=tk.DISABLED)
+        self.count_spin.config(state=tk.DISABLED)
+        self.summary_var.set("")
+        self.tree.delete(*self.tree.get_children())
+        self.progress_var.set("正在读取本地缓存...")
+        threading.Thread(target=self.cache_worker, daemon=True).start()
+
+    def cache_worker(self):
+        """后台线程：读取缓存，用与在线分析相同的解析路径渲染（无缓存时仅提示，不弹窗）"""
+        try:
+            cache = load_match_cache(self.cache_path)
+            if not cache:
+                self.event_queue.put(('progress', "客户端未运行，且没有本地缓存；启动游戏后点击「开始分析」"))
+                return
+            players, parsed, games = self.build_analysis(
+                cache['matches'], cache['my_puuid'], cache['champion_names'])
+            self.event_queue.put(('render', (players, parsed, games)))
+            when = (time.strftime('%m-%d %H:%M', time.localtime(cache['fetched_at']))
+                    if cache['fetched_at'] else '?')
+            self.event_queue.put(('progress', f"已载入缓存（{when} 分析，启动客户端后可刷新）"))
+        finally:
+            self.event_queue.put(('finished', None))
 
     def analysis_worker(self, count):
         """后台线程：通过 League Edge 逐局获取对局名单并统计玩家重复情况（结果经事件队列交主线程渲染）"""
@@ -1035,9 +1131,6 @@ class MatchHistoryWindow:
                 return
 
             # 5. 并发获取每局 SUMMARY（完整记分板：全员 puuid/名字/队伍/英雄）
-            players = {}
-            games = []  # 逐局信息（最新在前）：胜负 + 双方玩家，供对局列表渲染
-            parsed = 0
             total = len(match_ids)
             details = [None] * total
             executor = ThreadPoolExecutor(max_workers=self.FETCH_CONCURRENCY)
@@ -1058,92 +1151,107 @@ class MatchHistoryWindow:
                 # 窗口提前关闭时取消尚未开始的请求，不等待在途请求
                 executor.shutdown(wait=False, cancel_futures=True)
 
-            # 按列表顺序解析，保证"出现的局"时间顺序稳定
+            # 按列表顺序收集成功的原始数据，保证"出现的局"时间顺序稳定
+            matches = []
             for result in details:
                 status, detail = result if result else (None, None)
                 if status != 200 or not isinstance(detail, dict):
                     continue  # 单局失败不影响整体分析
                 match = detail.get('json')
-                if not isinstance(match, dict):
-                    continue
-                parsed += 1
+                if isinstance(match, dict):
+                    matches.append(match)
 
-                # 本局的时间与模式
-                created = match.get('gameCreation')
-                if created and created > 10 ** 12:  # 毫秒时间戳转秒
-                    created /= 1000.0
-                when = time.strftime('%m-%d %H:%M', time.localtime(created)) if created else '?'
-                mode = self.QUEUE_NAMES.get(match.get('queueId'), f"模式{match.get('queueId')}")
-                game_label = f"{mode} {when}"
+            if matches:
+                # 缓存最近一次成功拉取的原始数据，供客户端未运行时浏览
+                save_match_cache(self.cache_path, my_puuid, champion_names, matches)
 
-                # 第一遍：先定位"自己"所在队伍与胜负（自己在列表中的位置不固定）
-                participants = [p for p in match.get('participants') or [] if isinstance(p, dict)]
-                my_team = None
-                my_win = None
-                for participant in participants:
-                    if my_puuid and participant.get('puuid') == my_puuid:
-                        my_team = participant.get('teamId')
-                        # 本局胜负取自己的结果（extract_win 防御式解析，失败/未知单独标注）
-                        my_win = extract_win(participant, match)
-                        break
-                # 重开局（early surrender/IGNB）不区分胜负，win 字段不可信，显示"重开"
-                is_remake = detect_remake(match)
-                if is_remake:
-                    my_win = None
-                    game_result = '重开'
-                else:
-                    game_result = '胜利' if my_win else ('失败' if my_win is False else '未知')
-
-                # 第二遍：构建逐局名单（含自己）并统计其他玩家（含队友与对手）
-                match_scores = compute_match_scores(match, participants)  # 与 participants 等长，重开局为 None
-                game_players = []
-                for index, participant in enumerate(participants):
-                    puuid = participant.get('puuid')
-                    team_id = participant.get('teamId')
-                    is_me = bool(my_puuid and puuid == my_puuid)
-
-                    # 以 puuid 优先作为唯一标识，缺失时退回 summonerId / 名字
-                    key = puuid or participant.get('summonerId') or participant.get('riotIdGameName')
-                    # 显示名与游戏内一致（riotIdGameName），此版本 summonerName 为空
-                    name = participant.get('riotIdGameName') or participant.get('summonerName') or ''
-                    if not name:
-                        name = str(key) if key is not None else '?'
-                    is_ally = (my_team is not None and team_id is not None and team_id == my_team)
-                    is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
-
-                    entry = match_scores[index] if index < len(match_scores) else None
-                    game_players.append({
-                        'key': key, 'name': name, 'team_id': team_id, 'is_me': is_me,
-                        'is_ally': is_ally, 'is_enemy': is_enemy,
-                        'champion': extract_champion(participant, champion_names),
-                        'win': extract_win(participant, match),
-                        'kda': extract_kda(participant),
-                        'score': entry['score'] if entry else None,
-                        'badge': entry['badge'] if entry else '',
-                    })
-
-                    # 自己不计入查重聚合；key 缺失的异常记录也无法跨局聚合
-                    if is_me or key is None:
-                        continue
-                    stat = players.setdefault(key, {
-                        'name': name, 'count': 0, 'ally': 0, 'enemy': 0, 'games': []
-                    })
-                    stat['count'] += 1
-                    if is_ally:
-                        stat['ally'] += 1
-                    elif is_enemy:
-                        stat['enemy'] += 1
-                    stat['games'].append(game_label)
-
-                games.append({
-                    'mode': mode, 'when': when, 'label': game_label,
-                    'result': game_result, 'my_win': my_win, 'my_team': my_team,
-                    'is_remake': is_remake, 'players': game_players,
-                })
-
-            self.event_queue.put(('render', (players, parsed, games)))
+            self.event_queue.put(('render', self.build_analysis(matches, my_puuid, champion_names)))
         finally:
             self.event_queue.put(('finished', None))
+
+    @classmethod
+    def build_analysis(cls, matches, my_puuid, champion_names):
+        """解析 SUMMARY 原始数据，统计玩家重复情况（纯计算，在线分析与缓存浏览共用同一条路径）
+
+        返回 (players, parsed, games)：players 为跨局聚合统计，parsed 为解析局数，
+        games 为逐局信息（最新在前），供对局列表渲染。
+        """
+        players = {}
+        games = []
+        for match in matches:
+            # 本局的时间与模式
+            created = match.get('gameCreation')
+            if created and created > 10 ** 12:  # 毫秒时间戳转秒
+                created /= 1000.0
+            when = time.strftime('%m-%d %H:%M', time.localtime(created)) if created else '?'
+            mode = cls.QUEUE_NAMES.get(match.get('queueId'), f"模式{match.get('queueId')}")
+            game_label = f"{mode} {when}"
+
+            # 第一遍：先定位"自己"所在队伍与胜负（自己在列表中的位置不固定）
+            participants = [p for p in match.get('participants') or [] if isinstance(p, dict)]
+            my_team = None
+            my_win = None
+            for participant in participants:
+                if my_puuid and participant.get('puuid') == my_puuid:
+                    my_team = participant.get('teamId')
+                    # 本局胜负取自己的结果（extract_win 防御式解析，失败/未知单独标注）
+                    my_win = extract_win(participant, match)
+                    break
+            # 重开局（early surrender/IGNB）不区分胜负，win 字段不可信，显示"重开"
+            is_remake = detect_remake(match)
+            if is_remake:
+                my_win = None
+                game_result = '重开'
+            else:
+                game_result = '胜利' if my_win else ('失败' if my_win is False else '未知')
+
+            # 第二遍：构建逐局名单（含自己）并统计其他玩家（含队友与对手）
+            match_scores = compute_match_scores(match, participants)  # 与 participants 等长，重开局为 None
+            game_players = []
+            for index, participant in enumerate(participants):
+                puuid = participant.get('puuid')
+                team_id = participant.get('teamId')
+                is_me = bool(my_puuid and puuid == my_puuid)
+
+                # 以 puuid 优先作为唯一标识，缺失时退回 summonerId / 名字
+                key = puuid or participant.get('summonerId') or participant.get('riotIdGameName')
+                # 显示名与游戏内一致（riotIdGameName），此版本 summonerName 为空
+                name = participant.get('riotIdGameName') or participant.get('summonerName') or ''
+                if not name:
+                    name = str(key) if key is not None else '?'
+                is_ally = (my_team is not None and team_id is not None and team_id == my_team)
+                is_enemy = (my_team is not None and team_id is not None and team_id != my_team)
+
+                entry = match_scores[index] if index < len(match_scores) else None
+                game_players.append({
+                    'key': key, 'name': name, 'team_id': team_id, 'is_me': is_me,
+                    'is_ally': is_ally, 'is_enemy': is_enemy,
+                    'champion': extract_champion(participant, champion_names),
+                    'win': extract_win(participant, match),
+                    'kda': extract_kda(participant),
+                    'score': entry['score'] if entry else None,
+                    'badge': entry['badge'] if entry else '',
+                })
+
+                # 自己不计入查重聚合；key 缺失的异常记录也无法跨局聚合
+                if is_me or key is None:
+                    continue
+                stat = players.setdefault(key, {
+                    'name': name, 'count': 0, 'ally': 0, 'enemy': 0, 'games': []
+                })
+                stat['count'] += 1
+                if is_ally:
+                    stat['ally'] += 1
+                elif is_enemy:
+                    stat['enemy'] += 1
+                stat['games'].append(game_label)
+
+            games.append({
+                'mode': mode, 'when': when, 'label': game_label,
+                'result': game_result, 'my_win': my_win, 'my_team': my_team,
+                'is_remake': is_remake, 'players': game_players,
+            })
+        return players, len(matches), games
 
     def _poll_queue(self):
         """主线程轮询事件队列，保证所有 Tk 操作都在主线程执行"""

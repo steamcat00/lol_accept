@@ -31,3 +31,7 @@ build/
 # Credentials (qq-real-score 分支扫码功能的产物，等同登录凭据)
 mlol_cookie.txt
 mlol_area.json
+
+# 查重窗口的本地对局缓存（运行时生成）
+match_history_cache.json
+match_history_cache.json.tmp
