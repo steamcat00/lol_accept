@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+from versionstamp import get_version_info
+
 try:
     import psutil
 except ImportError:
@@ -24,6 +26,9 @@ try:
     import websocket
 except ImportError:
     websocket = None
+
+# 版本号：开发态实时读 git，打包后读构建期写死的 _build_version 模块
+VERSION_INFO = get_version_info()
 
 def get_client_info():
     """
@@ -460,7 +465,7 @@ def load_match_cache(path):
 class LolAutoAcceptGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("LOL 自动接受匹配")
+        self.root.title(f"LOL 自动接受匹配 {VERSION_INFO.display()}")
         self.root.geometry("860x440")
         self.root.minsize(760, 400)
         self.root.resizable(True, True)
@@ -938,7 +943,7 @@ class MatchHistoryWindow:
         self.cache_path = os.path.join(get_app_data_dir(), self.CACHE_FILE)
 
         self.window = tk.Toplevel(master)
-        self.window.title("对局记录查重")
+        self.window.title(f"对局记录查重 {VERSION_INFO.display()}")
         self.window.geometry("900x560")
         try:
             self.window.iconbitmap(get_resource_path("res/zilean_transparent.ico"))
@@ -1394,6 +1399,7 @@ class MatchHistoryWindow:
 
 
 def main():
+    print(f"[版本] {VERSION_INFO}")
     root = tk.Tk()
     app = LolAutoAcceptGUI(root)
     root.mainloop()

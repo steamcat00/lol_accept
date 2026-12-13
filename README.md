@@ -59,6 +59,16 @@ uv run main.py
 - 原帖地址：https://www.52pojie.cn/thread-2053819-1-1.html
 - 感谢原作者分享源码与思路
 
+## 🔢 版本号
+
+窗口标题会显示当前版本，例如 `LOL 自动接受匹配 v0.1.0-3-gabc1234`：
+
+- **开发态**：实时读取 `git describe --tags --dirty --always`。正好在 tag 上显示 `v0.1.0`；tag 后有提交显示 `v0.1.0-3-gabc1234`；工作区有改动追加 `-dirty`。
+- **打包后**：`build.py` 在构建前把版本写死到 `_build_version.py` 并编进 exe（构建结束自动删除），目标机无需 git 和源码仓库；exe"属性 → 详细信息"里同时写入 FileVersion / ProductVersion（如 `0.1.0.0`）。
+- 版本号以 git tag 为准，发版时打一个 `v0.1.1` 形式的 tag 即可。没有 git 时依次回退到 `pyproject.toml` 的 `version`、`VERSION` 文件、`dev`。
+
+版本号功能由独立库 `E:/_PythonProg/versionstamp` 提供（纯标准库，Python 3.9+）。本仓库通过 `pyproject.toml` 的 `[tool.uv.sources]` 以本地路径依赖它，首次构建前需确保该目录存在并执行 `uv sync`；日后库发布到 GitHub 后可把路径依赖换成 git URL。
+
 ## 📦 打包为单文件 EXE（Nuitka）
 
 推荐使用 **Nuitka** 打包，生成的 EXE 体积小、启动快、杀毒软件误报极低。
@@ -70,28 +80,33 @@ uv pip install nuitka
 
 ### 打包命令
 ```bash
-# 单文件、无控制台、带图标、包含tkinter插件
-uv run python -m nuitka \
-    --standalone \
-    --onefile \
-    --windows-console-mode=disable \
-    --enable-plugin=tk-inter \
-    --windows-icon-from-ico=res/zilean_transparent.ico \
-    --output-filename=lol_accept.exe \
-    --output-dir=dist \
-    --assume-yes-for-downloads \
-    --remove-output \
-    main.py
+# 推荐：项目自带脚本，自动铸版并写入 exe 版本资源
+uv run python build.py
+
+# 或双击 _build.cmd（内部同样调用 build.py）
 ```
 
-### 参数说明
+`build.py` 会自动在 Nuitka 命令中追加版本参数（无需手写）：
+
+| 参数 | 作用 |
+|------|------|
+| `--windows-file-version=0.1.0.0` | exe 属性里的文件版本 |
+| `--windows-product-version=0.1.0.0` | exe 属性里的产品版本 |
+| `--include-module=_build_version` | 把构建期版本模块编进 exe |
+| `--windows-product-name=...` | 产品名称（"LOL 自动接受匹配"） |
+| `--windows-file-description=...` | 文件描述（"LOL 自动接受匹配"） |
+
+> 直接手写 `python -m nuitka ...` 也能出包，但不会铸版：目标机没有 git/源码时会显示 `vdev`，exe 属性里也没有版本号，因此不推荐。
+
+### 参数说明（build.py 使用的固定参数）
 | 参数 | 作用 |
 |------|------|
 | `--standalone` | 独立模式，包含所有依赖 |
 | `--onefile` | 打包为单个 EXE 文件 |
 | `--windows-console-mode=disable` | 隐藏控制台窗口（GUI程序必加） |
 | `--enable-plugin=tk-inter` | 正确打包 tkinter/Tcl/Tk |
-| `--windows-icon-from-ico=...` | 设置 EXE 图标（同时也是窗口/任务栏图标需配合代码 `root.iconbitmap()`） |
+| `--windows-icon-from-ico=...` | 设置 EXE 图标（窗口图标另由代码 `root.iconbitmap()` 设置） |
+| `--include-module=_build_version` | 编入 versionstamp 生成的版本模块 |
 | `--assume-yes-for-downloads` | 自动下载依赖工具（如 Dependency Walker） |
 
 ### 输出

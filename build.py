@@ -8,6 +8,8 @@ import os
 import shutil
 import tempfile
 
+from versionstamp import nuitka_args, remove_stamp, write_stamp
+
 PROJECT_NAME = "lol_accept"
 MAIN_SCRIPT = "main.py"
 ICON_FILE = "res/zilean_transparent.ico"
@@ -37,6 +39,13 @@ def main():
     else:
         print(f"[WARN] 找不到图标文件 {ICON_FILE}，将使用默认图标")
 
+    # 构建期铸版：生成 _build_version.py，Nuitka 通过 --include-module 编进 exe；
+    # 构建结束必须清理，否则开发态会一直读到旧的 stamp（优先于 git）。
+    info = write_stamp(".")
+    print(f"[INFO] 版本: {info.display()} (来源: {info.source}, commit: {info.commit or '-'})")
+    print(f"[INFO] 构建时间: {info.build_time}")
+    print(f"[INFO] PE 版本: {info.windows_version()}")
+
     cmd = [
         PYTHON, "-m", "nuitka",
         "--standalone",
@@ -44,6 +53,9 @@ def main():
         "--windows-console-mode=disable",
         "--enable-plugin=tk-inter",
         *icon_arg,
+        *nuitka_args(info,
+                     product_name="LOL 自动接受匹配",
+                     file_description="LOL 自动接受匹配"),
         f"--output-filename={PROJECT_NAME}.exe",
         f"--output-dir={BUILD_DIR}",
         "--assume-yes-for-downloads",
@@ -54,7 +66,10 @@ def main():
     print(f"[CMD] {' '.join(cmd)}")
     print()
 
-    result = subprocess.run(cmd)
+    try:
+        result = subprocess.run(cmd)
+    finally:
+        remove_stamp(".")
     if result.returncode != 0:
         print(f"\n[ERROR] 打包失败，退出码: {result.returncode}")
         return result.returncode

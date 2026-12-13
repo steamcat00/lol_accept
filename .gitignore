@@ -28,6 +28,8 @@ dist/
 build/
 *.egg-info/
 *.zip
+# 打包时由 build.py 现场生成、构建结束即删除（见 versionstamp 库）
+_build_version.py
 # Credentials (qq-real-score 分支扫码功能的产物，等同登录凭据)
 mlol_cookie.txt
 mlol_area.json
